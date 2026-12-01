@@ -724,19 +724,45 @@ def save_scraped_reviews_to_db(perfume_id: str, reviews: list[dict]):
                 added = True
         depth += 1
 
+    # ЗАЩИТА FRAGRANTICA: удаляем только старые магазинные отзывы, НЕ трогая отзывы с Fragrantica!
     safe_db(
         supabase.table("perfume_prices")
         .delete()
         .eq("perfume_id", perfume_id)
         .eq("volume", "REVIEW")
+        .neq("store_name", "fragrantica")
     )
 
+    # Читаем уже существующие отзывы (например, с Fragrantica), чтобы не создавать дубликаты
+    existing_fingerprints = set()
+    try:
+        ex_res = safe_db(
+            supabase.table("perfume_prices")
+            .select("store_url")
+            .eq("perfume_id", perfume_id)
+            .eq("volume", "REVIEW")
+        )
+        for row in ((ex_res.data if ex_res and hasattr(ex_res, "data") else []) or []):
+            raw_u = (row.get("store_url") or "").strip()
+            body_part = raw_u.split("]", 1)[-1].strip().lower()
+            norm_fp = re.sub(r"\s+", " ", body_part)[:80]
+            if norm_fp:
+                existing_fingerprints.add(norm_fp)
+    except Exception:
+        pass
+
     review_price_rows = []
+    deduped_interleaved = []
     for rev in interleaved[:24]:
         store_tag = rev["store"]
         author = re.sub(r"[\|\[\]]+", " ", rev.get("author", "Покупатель")).strip() or "Покупатель"
         rating = max(1, min(5, int(rev.get("rating", 5))))
         text_body = rev["text"].strip()
+        norm_fp = re.sub(r"\s+", " ", text_body.lower())[:80]
+        if not norm_fp or norm_fp in existing_fingerprints:
+            continue
+        existing_fingerprints.add(norm_fp)
+        deduped_interleaved.append(rev)
         encoded_payload = f"[{rating}★|{author}] {text_body}"
         review_price_rows.append({
             "perfume_id": perfume_id,
@@ -750,8 +776,17 @@ def save_scraped_reviews_to_db(perfume_id: str, reviews: list[dict]):
         safe_db(supabase.table("perfume_prices").insert(review_price_rows))
 
     try:
-        supabase.table("perfume_reviews").delete().eq("perfume_id", perfume_id).ilike("comment", "[SRC:%").execute()
-        for rev in interleaved[:20]:
+        # Удаляем только магазинные [SRC:...], НЕ удаляя [SRC:fragrantica|...]
+        ex_revs = supabase.table("perfume_reviews").select("id, comment").eq("perfume_id", perfume_id).ilike("comment", "[SRC:%").execute()
+        ids_to_del = [
+            r["id"]
+            for r in ((ex_revs.data if ex_revs and hasattr(ex_revs, "data") else []) or [])
+            if not str(r.get("comment") or "").lower().startswith("[src:fragrantica|")
+        ]
+        if ids_to_del:
+            supabase.table("perfume_reviews").delete().in_("id", ids_to_del).execute()
+
+        for rev in deduped_interleaved[:20]:
             author = re.sub(r"[\|\[\]]+", " ", rev.get("author", "Покупатель")).strip() or "Покупатель"
             tagged_comment = f"[SRC:{rev['store']}|{author}] {rev['text'].strip()}"
             supabase.table("perfume_reviews").insert({
@@ -2239,6 +2274,64 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
         if l_reviews:
             all_scraped_reviews.extend(l_reviews)
 
+        # 4.1. ДОПОЛНИТЕЛЬНЫЕ ПРОВЕРЕННЫЕ МАГАЗИНЫ (Арома-Бутик, Оренталь, AllureParfum)
+        # Каждый магазин изолирован в своём try/except и cooldown, чтобы никогда не замедлять и не ломать основной цикл!
+        extra_trusted_stores = [
+            {
+                "key": "aromabutik",
+                "name": "Арома-Бутик",
+                "base": "https://www.aroma-butik.ru",
+                "search_url": f"https://www.aroma-butik.ru/search?q={encoded_plus}",
+                "card_sel": '[class*="product"], [class*="item"], [class*="goods"], article',
+            },
+            {
+                "key": "orental",
+                "name": "Оренталь",
+                "base": "https://www.orental.ru",
+                "search_url": f"https://www.orental.ru/search/?q={encoded_plus}",
+                "card_sel": '[class*="product"], [class*="item"], [class*="catalog"], article',
+            },
+            {
+                "key": "allureparfum",
+                "name": "AllureParfum",
+                "base": "https://allureparfum.ru",
+                "search_url": f"https://allureparfum.ru/search/?q={encoded_plus}",
+                "card_sel": '[class*="product"], [class*="item"], [class*="t-store"], article',
+            },
+        ]
+
+        for ext_st in extra_trusted_stores:
+            st_key = ext_st["key"]
+            st_title = ext_st["name"]
+            if is_store_on_cooldown(st_key):
+                blocked_stores.append(st_title)
+                continue
+            try:
+                ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_rivegauche_or_letu_v21(
+                    page, ext_st, brand, title, known_urls.get(st_title), target_conc=target_conc
+                )
+                if ext_status == STATUS_NOT_FOUND and known_urls.get(st_title):
+                    ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_rivegauche_or_letu_v21(
+                        page, ext_st, brand, title, None, target_conc=target_conc
+                    )
+                record_store_status(st_key, ext_status)
+                if ext_status == STATUS_FOUND:
+                    found_offers.extend(ext_offers)
+                elif ext_status == STATUS_NOT_FOUND:
+                    confirmed_not_found_stores.append(st_title)
+                else:
+                    blocked_stores.append(st_title)
+
+                if ext_pyramid and not best_pyramid:
+                    best_pyramid = ext_pyramid
+                if ext_reviews:
+                    all_scraped_reviews.extend(ext_reviews)
+            except Exception:
+                blocked_stores.append(st_title)
+
+            if low_cpu:
+                await asyncio.sleep(0.3)
+
         # 5. Запись цен в БД
         stores_to_clean = list({off["store_name"] for off in found_offers} | set(confirmed_not_found_stores))
         for st_name in stores_to_clean:
@@ -2268,7 +2361,14 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
             save_scraped_reviews_to_db(perfume_id, all_scraped_reviews)
 
         update_payload = {}
-        if best_pyramid:
+        # ЗАЩИТА ПИРАМИДЫ НОТ: если у парфюма уже заполнены ноты (например, с Fragrantica),
+        # магазины НЕ перезаписывают существующую пирамиду, а заполняют её только если она была пустой!
+        has_existing_pyramid = bool(
+            (perfume.get("top_notes") and len(perfume.get("top_notes")) > 0)
+            or (perfume.get("heart_notes") and len(perfume.get("heart_notes")) > 0)
+            or (perfume.get("base_notes") and len(perfume.get("base_notes")) > 0)
+        )
+        if best_pyramid and not has_existing_pyramid:
             if best_pyramid.get("top_notes"):
                 update_payload["top_notes"] = best_pyramid["top_notes"]
             if best_pyramid.get("heart_notes"):
@@ -2382,7 +2482,7 @@ def fetch_all_perfumes_from_db(start_offset: int = 0, max_batch: int = 0) -> lis
     while True:
         res = safe_db(
             supabase.table("perfumes")
-            .select("id, title, brand")
+            .select("id, title, brand, top_notes, heart_notes, base_notes")
             .order("id")
             .range(offset, offset + step - 1)
         )
@@ -2431,8 +2531,8 @@ async def main():
         print(f"⚡ Умный поиск «{search_filter}» в базе данных...")
         query_words = normalize_text(search_filter).split()
         longest_word = max(query_words, key=len) if query_words else search_filter
-        res_t = safe_db(supabase.table("perfumes").select("id, title, brand").ilike("title", f"%{longest_word}%"))
-        res_b = safe_db(supabase.table("perfumes").select("id, title, brand").ilike("brand", f"%{longest_word}%"))
+        res_t = safe_db(supabase.table("perfumes").select("id, title, brand, top_notes, heart_notes, base_notes").ilike("title", f"%{longest_word}%"))
+        res_b = safe_db(supabase.table("perfumes").select("id, title, brand, top_notes, heart_notes, base_notes").ilike("brand", f"%{longest_word}%"))
 
         candidates = []
         seen_ids = set()
