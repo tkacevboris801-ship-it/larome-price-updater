@@ -1,0 +1,54 @@
+name: Sillage Fragrantica Notes & Reviews Sync
+
+on:
+  schedule:
+    # Запускается автоматически каждые 6 часов небольшими безопасными пачками по 25 ароматов (~5-7 минут на запуск)
+    - cron: '15 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: 'Сколько ароматов синхронизировать за один запуск (рекомендуется 20-35)'
+        required: false
+        default: '25'
+      query:
+        description: 'Необязательный фильтр по бренду или названию (оставь пустым для авто-очереди)'
+        required: false
+        default: ''
+
+concurrency:
+  group: sillage-fragrantica-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-fragrantica:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install playwright beautifulsoup4 supabase
+          playwright install --with-deps chromium
+
+      - name: Run safe Fragrantica sync batch
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          LIMIT_VAL="${{ github.event.inputs.limit || '25' }}"
+          QUERY_VAL="${{ github.event.inputs.query || '' }}"
+          if [ -n "$QUERY_VAL" ]; then
+            python sync_fragrantica.py "$QUERY_VAL" --limit "$LIMIT_VAL" --headless
+          else
+            python sync_fragrantica.py --limit "$LIMIT_VAL" --headless
+          fi
