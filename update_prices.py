@@ -2104,16 +2104,26 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
         except asyncio.QueueEmpty:
             break
 
-        # Пересоздаём вкладку каждые 25 духов (или если вкладка упала), чтобы освобождать RAM Chromium
-        if processed_since_recycle >= 25 or page.is_closed():
+        # Пересоздаём вкладку каждые 12 духов (или если вкладка упала), чтобы освобождать RAM и /dev/shm Chromium на Linux-раннерах
+        try:
+            if processed_since_recycle >= 12 or page.is_closed():
+                try:
+                    if not page.is_closed():
+                        await page.close()
+                except Exception:
+                    pass
+                page = await create_clean_page()
+                processed_since_recycle = 0
+            processed_since_recycle += 1
+        except Exception as e:
+            print(f"⚠️ Воркер #{worker_id}: ошибка пересоздания вкладки ({e}), пробуем снова...")
             try:
-                if not page.is_closed():
-                    await page.close()
+                await asyncio.sleep(1.5)
+                page = await create_clean_page()
+                processed_since_recycle = 0
             except Exception:
-                pass
-            page = await create_clean_page()
-            processed_since_recycle = 0
-        processed_since_recycle += 1
+                queue.task_done()
+                continue
 
         perfume_id = perfume["id"]
         brand = (perfume.get("brand") or "").strip()
@@ -2581,6 +2591,10 @@ async def main():
             win_pos,
             "--window-size=1024,700",
             "--disable-blink-features=AutomationControlled",
+            "--disable-dev-shm-usage",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--js-flags=--max-old-space-size=512",
         ]
         ctx_kwargs = {
             "user_data_dir": profile_dir,
@@ -2612,7 +2626,7 @@ async def main():
             asyncio.create_task(worker(i, queue, context, len(perfumes), low_cpu=args.low_cpu))
             for i in range(active_workers)
         ]
-        await asyncio.gather(*tasks)
+        await asyncio.gather(*tasks, return_exceptions=True)
         await context.close()
 
     print("\n🎉 Синхронизация цен, объёмов, наличия, нот и отзывов успешно завершена!")
