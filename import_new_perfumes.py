@@ -902,15 +902,7 @@ def _insert_perfume_and_offers(
         }
         for off in real_offers
     ]
-    for rev in scraped_reviews:
-        author_clean = rev["author"].replace("|", " ").replace("]", " ").replace("[", " ").strip()
-        price_rows.append({
-            "perfume_id": new_id,
-            "store_name": rev["store"],
-            "volume": "REVIEW",
-            "price": 0,
-            "store_url": f"[{rev['rating']}★|{author_clean}] {rev['text']}"[:900],
-        })
+    # Отзывы из магазинов больше не сохраняем — отзывы берутся только с Fragrantica и от пользователей Sillage
 
     if price_rows:
         exec_db(lambda sb: sb.table("perfume_prices").insert(price_rows), retries=4)
