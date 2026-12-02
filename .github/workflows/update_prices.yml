@@ -1,14 +1,19 @@
-name: Auto Update Perfume Prices (10 Parallel Shards)
+name: Auto Update Perfume Prices
 
 on:
   schedule:
-    - cron: '0 0 * * *'
+    # Автоматический ежедневный запуск в 01:00 UTC (04:00 по Москве)
+    - cron: '0 1 * * *'
   workflow_dispatch:
     inputs:
       batch_size:
-        description: 'Perfumes per shard (10 x 700 = 7000)'
+        description: 'Perfumes per shard (15 x 700 = 10500)'
         required: false
         default: '700'
+
+concurrency:
+  group: sillage-auto-update-prices
+  cancel-in-progress: false
 
 jobs:
   update-prices-shard:
@@ -17,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
 
     steps:
       - name: Checkout repository
@@ -30,7 +35,8 @@ jobs:
 
       - name: Install dependencies and Chromium
         run: |
-          pip install supabase playwright beautifulsoup4 python-dotenv
+          pip install --upgrade pip
+          pip install playwright beautifulsoup4 supabase
           playwright install --with-deps chromium
 
       - name: Run price updater shard ${{ matrix.shard }}
@@ -39,6 +45,7 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           RU_PROXY: ${{ secrets.RU_PROXY }}
         run: |
-          BATCH=${{ github.event.inputs.batch_size || 700 }}
+          BATCH="${{ github.event.inputs.batch_size || '700' }}"
           OFFSET=$(( ${{ matrix.shard }} * BATCH ))
-          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python update_prices.py --offset $OFFSET --batch $BATCH --workers 3
+          echo "🚀 Запуск шарда #${{ matrix.shard }}: offset=$OFFSET, batch=$BATCH"
+          python update_prices.py --offset "$OFFSET" --batch "$BATCH" --workers 3 --headless
