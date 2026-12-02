@@ -205,6 +205,27 @@ EXTRA_STORE_SECTIONS = [
         "gender": "Унисекс",
         "max_pages": 90,
     },
+    {
+        "store_name": "Арома-Бутик",
+        "base_domain": "https://www.aroma-butik.ru",
+        "url_template": "https://www.aroma-butik.ru/parfyumeriya?page={page}",
+        "gender": "Унисекс",
+        "max_pages": 160,
+    },
+    {
+        "store_name": "Оренталь",
+        "base_domain": "https://www.orental.ru",
+        "url_template": "https://www.orental.ru/parfyumeriya/?PAGEN_1={page}",
+        "gender": "Унисекс",
+        "max_pages": 160,
+    },
+    {
+        "store_name": "AllureParfum",
+        "base_domain": "https://allureparfum.ru",
+        "url_template": "https://allureparfum.ru/catalog?page={page}",
+        "gender": "Унисекс",
+        "max_pages": 100,
+    },
 ]
 
 ALLOWED_VOLUMES = {
@@ -718,34 +739,100 @@ def parse_extra_store_product_details(detail_page, prod_url: str, store_name: st
         if m_base:
             base_notes = clean_notes_list(m_base.group(1))
 
-        # Ищем ВСЕ упоминания объёма на странице (чтобы рекламный баннер "пробник 2 мл в подарок" в шапке не сбивал парсинг флакона 50/100 мл!)
+        # 1. Сначала проверяем построчные таблицы вариантов (Арома-Бутик, Оренталь в табличном виде),
+        #    отсекая строки с «(пробник)», «(уценка)», «(тестер)», «отливант», «распив», «сэмпл» и артикулами!
+        by_vol_offers: dict[str, int] = {}
+        candidate_rows = soup.select(
+            ".goods-table__row, .product-offers__row, .product-variants__item, "
+            ".b-productVariants__item, [class*='offer-row'], [class*='variant-row'], tr, li, div"
+        )
+        for row in candidate_rows:
+            raw_r = row.get_text(" ", strip=True)
+            if len(raw_r) < 12 or len(raw_r) > 380:
+                continue
+            if len(re.findall(r"(?i)артикул\s*\d+", raw_r)) > 1:
+                continue
+            r_low = raw_r.lower()
+            if ("мл" not in r_low and "ml" not in r_low) or ("руб" not in r_low and "₽" not in r_low):
+                continue
+            if any(bad in r_low for bad in [
+                "нет в наличии", "распродано", "уведомить", "ожидается", "под заказ",
+                "тестер", "tester", "уценка", "уценен", "поврежден", "витрин",
+                "пробник", "отливант", "распив", "миниатюра", "семпл", "сэмпл", "sample",
+                "дезодорант", "лосьон", "гель", "крем", "мыло", "рефил", "набор"
+            ]):
+                continue
+            row_copy = BeautifulSoup(str(row), "html.parser")
+            for old_el in row_copy.select(
+                "del, s, strike, [class*='old'], [class*='crossed'], [class*='split'], [style*='line-through']"
+            ):
+                old_el.decompose()
+            rc_txt = row_copy.get_text(" ", strip=True)
+            rc_txt = re.sub(r"(?i)артикул\s*[:#№]?\s*\d+", " ", rc_txt)
+            rc_txt = re.sub(r"[-−–]\s*\d[\d\s]*\s*(?:₽|руб\.?|%)", " ", rc_txt, flags=re.IGNORECASE)
+            rc_txt = re.sub(r"\d[\d\s]*\s*(?:₽|руб\.?)?\s*[xх×*]\s*4\s*(?:в\s*сплит|платеж\w*|долями)?", " ", rc_txt, flags=re.IGNORECASE)
+            vm = re.search(r"\b(\d{1,3}(?:[.,]\d)?)\s*(?:мл|ml)\.?(?:\b|\s|$)", rc_txt, re.IGNORECASE)
+            if not vm:
+                continue
+            vf = float(vm.group(1).replace(",", "."))
+            if vf < 15.0:
+                continue
+            vs = format_vol(vf)
+            if not vs:
+                continue
+            rc_joined = re.sub(r"\b(\d{1,3})[\s\xa0\u202f]+(\d{3})\b", r"\1\2", rc_txt)
+            p_list = [
+                int(p) for p in re.findall(r"\b(\d{4,6})\s*(?:₽|руб\.?)", rc_joined, re.IGNORECASE)
+                if 1500 <= int(p) <= 180000 and (vf < 30.0 or (int(p) / vf) >= 22.0)
+            ]
+            if p_list:
+                best_p = min(p_list)
+                if vs not in by_vol_offers or best_p < by_vol_offers[vs]:
+                    by_vol_offers[vs] = best_p
+
+        if by_vol_offers:
+            reviews = extract_reviews_from_soup(soup, store_name.lower(), max_reviews=4)
+            return {
+                "top_notes": top_notes,
+                "heart_notes": heart_notes,
+                "base_notes": base_notes,
+                "offers": [{"volume": k, "price": v} for k, v in by_vol_offers.items()],
+                "reviews": reviews,
+            }
+
+        # 2. Если страница содержит отливанты/распив (например, AllureParfum 1-10 мл), не берём общий фолбэк цены
+        if any(w in page_lower for w in ("отливант", "распив")):
+            return None
+
+        # 3. Классический разбор одиночной карточки (Золотое Яблоко, Рив Гош, Л'Этуаль)
+        clean_page_txt = re.sub(r"(?i)артикул\s*[:#№]?\s*\d+", " ", page_txt)
+        clean_page_txt = re.sub(r"[-−–]\s*\d[\d\s]*\s*(?:₽|руб\.?|%)", " ", clean_page_txt, flags=re.IGNORECASE)
+        clean_page_txt = re.sub(r"\d[\d\s]*\s*(?:₽|руб\.?)?\s*[xх×*]\s*4\s*(?:в\s*сплит|платеж\w*|долями)?", " ", clean_page_txt, flags=re.IGNORECASE)
+
         all_vol_matches = re.findall(
             r"\b(\d{1,3}(?:[.,]\d)?)\s*(?:мл|ml|объ[её]м\s*/\s*мл)\b",
-            page_txt,
+            clean_page_txt,
             re.IGNORECASE,
         )
         valid_vols = []
         for vm in all_vol_matches:
             try:
                 vf = float(vm.replace(",", "."))
-                if vf >= 7.5:
+                if vf >= 15.0:
                     vs = format_vol(vf)
                     if vs and vs not in valid_vols:
                         valid_vols.append(vs)
             except Exception:
                 pass
         vol_str = valid_vols[0] if valid_vols else "50 мл"
+        vol_num_check = float(vol_str.split()[0].replace(",", ".")) if valid_vols else 50.0
 
-        joined_nums = re.sub(r"\b(\d{1,3})[\s\xa0\u202f]+(\d{3})\b", r"\1\2", page_txt)
+        joined_nums = re.sub(r"\b(\d{1,3})[\s\xa0\u202f]+(\d{3})\b", r"\1\2", clean_page_txt)
         p_matches = re.findall(r"\b(\d{4,6})\s*(?:₽|руб|р\.?)", joined_nums, re.IGNORECASE)
-        valid_p = [int(p) for p in p_matches if 1200 <= int(p) <= 220000]
-        if not valid_p:
-            for meta_p in soup.select('meta[itemprop="price"][content], [data-at-price], [class*="price"]'):
-                raw_mp = meta_p.get("content") or meta_p.get_text(" ", strip=True) or ""
-                raw_mp_clean = re.sub(r"\b(\d{1,3})[\s\xa0\u202f]+(\d{3})\b", r"\1\2", str(raw_mp))
-                for m_d in re.findall(r"\b(\d{4,6})\b", raw_mp_clean):
-                    if 1200 <= int(m_d) <= 220000:
-                        valid_p.append(int(m_d))
+        valid_p = [
+            int(p) for p in p_matches
+            if 1500 <= int(p) <= 220000 and (vol_num_check < 30.0 or (int(p) / vol_num_check) >= 22.0)
+        ]
         if not valid_p:
             return None
 
@@ -997,6 +1084,9 @@ def import_clean_perfumes(
                     or (sf in ("goldapple", "ga", "зя") and "яблоко" in st_code)
                     or (sf in ("rivegauche", "rg", "рг") and "рив" in st_code)
                     or (sf in ("letoile", "letu", "лэтуаль", "летуаль") and "этуаль" in st_code)
+                    or (sf in ("aromabutik", "aroma-butik", "аб", "аромабутик") and "арома" in st_code)
+                    or (sf in ("orental", "оренталь") and "оренталь" in st_code)
+                    or (sf in ("allure", "allureparfum", "аллюр") and "allure" in st_code)
                 )
                 if match_filter and p_num <= extra_store["max_pages"]:
                     tasks_queue.append({
