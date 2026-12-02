@@ -43,6 +43,7 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          RU_PROXY: ${{ secrets.RU_PROXY }}
         run: |
           LIMIT_VAL="${{ github.event.inputs.limit || '25' }}"
           QUERY_VAL="${{ github.event.inputs.query || '' }}"
