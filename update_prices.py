@@ -700,31 +700,10 @@ async def extract_live_reviews_from_page(page, store_label: str, html_content: s
 
 
 def save_scraped_reviews_to_db(perfume_id: str, reviews: list[dict]):
-    if not reviews:
-        return
-
-    # Чередуем (round-robin) отзывы по разным магазинам, чтобы не было перекоса в один магазин
-    buckets: dict[str, list[dict]] = {}
-    order: list[str] = []
-    for r in reviews:
-        st = r.get("store", "randewoo").strip().lower()
-        if st not in buckets:
-            buckets[st] = []
-            order.append(st)
-        buckets[st].append(r)
-
-    interleaved: list[dict] = []
-    depth = 0
-    added = True
-    while added and len(interleaved) < 24:
-        added = False
-        for st in order:
-            if depth < len(buckets[st]):
-                interleaved.append(buckets[st][depth])
-                added = True
-        depth += 1
-
-    # ЗАЩИТА FRAGRANTICA: удаляем только старые магазинные отзывы, НЕ трогая отзывы с Fragrantica!
+    """
+    Отзывы из магазинов (Randewoo, Золотое Яблоко, Рив Гош, ЛЭТУАЛЬ и др.) больше НЕ сохраняются:
+    удаляем старые магазинные отзывы у данного аромата, оставляя ТОЛЬКО отзывы с Fragrantica и отзывы пользователей Sillage!
+    """
     safe_db(
         supabase.table("perfume_prices")
         .delete()
@@ -732,52 +711,14 @@ def save_scraped_reviews_to_db(perfume_id: str, reviews: list[dict]):
         .eq("volume", "REVIEW")
         .neq("store_name", "fragrantica")
     )
-
-    # Читаем уже существующие отзывы (например, с Fragrantica), чтобы не создавать дубликаты
-    existing_fingerprints = set()
     try:
-        ex_res = safe_db(
-            supabase.table("perfume_prices")
-            .select("store_url")
+        ex_revs = (
+            supabase.table("perfume_reviews")
+            .select("id, comment")
             .eq("perfume_id", perfume_id)
-            .eq("volume", "REVIEW")
+            .ilike("comment", "[SRC:%")
+            .execute()
         )
-        for row in ((ex_res.data if ex_res and hasattr(ex_res, "data") else []) or []):
-            raw_u = (row.get("store_url") or "").strip()
-            body_part = raw_u.split("]", 1)[-1].strip().lower()
-            norm_fp = re.sub(r"\s+", " ", body_part)[:80]
-            if norm_fp:
-                existing_fingerprints.add(norm_fp)
-    except Exception:
-        pass
-
-    review_price_rows = []
-    deduped_interleaved = []
-    for rev in interleaved[:24]:
-        store_tag = rev["store"]
-        author = re.sub(r"[\|\[\]]+", " ", rev.get("author", "Покупатель")).strip() or "Покупатель"
-        rating = max(1, min(5, int(rev.get("rating", 5))))
-        text_body = rev["text"].strip()
-        norm_fp = re.sub(r"\s+", " ", text_body.lower())[:80]
-        if not norm_fp or norm_fp in existing_fingerprints:
-            continue
-        existing_fingerprints.add(norm_fp)
-        deduped_interleaved.append(rev)
-        encoded_payload = f"[{rating}★|{author}] {text_body}"
-        review_price_rows.append({
-            "perfume_id": perfume_id,
-            "store_name": store_tag,
-            "volume": "REVIEW",
-            "price": 0,
-            "store_url": encoded_payload[:900],
-        })
-
-    if review_price_rows:
-        safe_db(supabase.table("perfume_prices").insert(review_price_rows))
-
-    try:
-        # Удаляем только магазинные [SRC:...], НЕ удаляя [SRC:fragrantica|...]
-        ex_revs = supabase.table("perfume_reviews").select("id, comment").eq("perfume_id", perfume_id).ilike("comment", "[SRC:%").execute()
         ids_to_del = [
             r["id"]
             for r in ((ex_revs.data if ex_revs and hasattr(ex_revs, "data") else []) or [])
@@ -785,15 +726,6 @@ def save_scraped_reviews_to_db(perfume_id: str, reviews: list[dict]):
         ]
         if ids_to_del:
             supabase.table("perfume_reviews").delete().in_("id", ids_to_del).execute()
-
-        for rev in deduped_interleaved[:20]:
-            author = re.sub(r"[\|\[\]]+", " ", rev.get("author", "Покупатель")).strip() or "Покупатель"
-            tagged_comment = f"[SRC:{rev['store']}|{author}] {rev['text'].strip()}"
-            supabase.table("perfume_reviews").insert({
-                "perfume_id": perfume_id,
-                "rating": max(1, min(5, int(rev.get("rating", 5)))),
-                "comment": tagged_comment,
-            }).execute()
     except Exception:
         pass
 
@@ -2272,7 +2204,29 @@ def cleanup_duplicate_perfumes_in_db():
 
 
 def cleanup_corrupted_db_data():
-    print("🔄 Очистка ошибочных цен отливантов и сверка цен каталога (perfumes.price) с таблицей (perfume_prices)...")
+    print("🔄 Очистка старых отзывов из магазинов (оставляем только Fragrantica и Sillage) и сверка цен...")
+    try:
+        safe_db(
+            supabase.table("perfume_prices")
+            .delete()
+            .eq("volume", "REVIEW")
+            .neq("store_name", "fragrantica")
+        )
+        ex_store_revs = safe_db(
+            supabase.table("perfume_reviews")
+            .select("id, comment")
+            .ilike("comment", "[SRC:%")
+            .limit(3000)
+        )
+        del_rev_ids = [
+            r["id"]
+            for r in ((ex_store_revs.data if ex_store_revs and hasattr(ex_store_revs, "data") else []) or [])
+            if not str(r.get("comment") or "").lower().startswith("[src:fragrantica|")
+        ]
+        for i in range(0, len(del_rev_ids), 100):
+            safe_db(supabase.table("perfume_reviews").delete().in_("id", del_rev_ids[i : i + 100]))
+    except Exception:
+        pass
     try:
         bad_allure = safe_db(
             supabase.table("perfume_prices")
