@@ -780,9 +780,9 @@ def parse_extra_store_product_details(detail_page, prod_url: str, store_name: st
             vs = format_vol(vf)
             if not vs:
                 continue
-            rc_joined = re.sub(r"\b(\d{1,3})[\s\xa0\u202f]+(\d{3})\b", r"\1\2", rc_txt)
+            rc_joined = re.sub(r"\b(\d{1,3})(?:[\s\xa0\u202f]+|\.)(\d{3})\b", r"\1\2", rc_txt)
             p_list = [
-                int(p) for p in re.findall(r"\b(\d{4,6})\s*(?:₽|руб\.?)", rc_joined, re.IGNORECASE)
+                int(p) for p in re.findall(r"\b(\d{4,6})\s*\.?\s*(?:₽|руб\.?)", rc_joined, re.IGNORECASE)
                 if 1500 <= int(p) <= 180000 and (vf < 30.0 or (int(p) / vf) >= 22.0)
             ]
             if p_list:
