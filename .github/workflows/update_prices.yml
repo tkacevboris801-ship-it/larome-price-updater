@@ -2,14 +2,14 @@ name: Auto Update Perfume Prices
 
 on:
   schedule:
-    # Автоматический ежедневный запуск в 01:00 UTC (04:00 по Москве)
-    - cron: '0 1 * * *'
+    # Автоматический ежедневный запуск в 06:00 UTC (09:00 по Москве) для обхода всех 13 500 духов на 15 шардах
+    - cron: '0 6 * * *'
   workflow_dispatch:
     inputs:
       batch_size:
-        description: 'Perfumes per shard (15 x 700 = 10500)'
+        description: 'Perfumes per shard (15 x 900 = 13500)'
         required: false
-        default: '700'
+        default: '900'
 
 concurrency:
   group: sillage-auto-update-prices
@@ -45,7 +45,7 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           RU_PROXY: ${{ secrets.RU_PROXY }}
         run: |
-          BATCH="${{ github.event.inputs.batch_size || '700' }}"
+          BATCH="${{ github.event.inputs.batch_size || '900' }}"
           OFFSET=$(( ${{ matrix.shard }} * BATCH ))
           echo "🚀 Запуск шарда #${{ matrix.shard }}: offset=$OFFSET, batch=$BATCH"
           python update_prices.py --offset "$OFFSET" --batch "$BATCH" --workers 3 --headless
