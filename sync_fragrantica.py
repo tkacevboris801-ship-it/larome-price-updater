@@ -79,33 +79,46 @@ def safe_db(query_builder, retries: int = 3):
 
 
 def parse_playwright_proxy(raw_proxy: str | None) -> dict | None:
-    if not raw_proxy or not raw_proxy.strip():
+    """
+    Извлекает чистый IP:PORT и логин/пароль регулярным выражением (даже если в GitHub Secrets
+    случайно попали квадратные скобки Markdown [http://...](...) или кавычки) — 1-в-1 как в update_prices.py.
+    """
+    if not raw_proxy:
         return None
-    s = raw_proxy.strip().strip('"').strip("'")
-    if "=" in s and s.upper().startswith("RU_PROXY"):
-        s = s.split("=", 1)[1].strip().strip('"').strip("'")
+    s = str(raw_proxy).strip()
     if not s:
         return None
-    if "://" not in s:
-        parts = s.split(":")
-        if len(parts) == 4:
-            ip, port, user, pw = parts
-            return {
-                "server": f"http://{ip}:{port}",
-                "username": user,
-                "password": pw,
-                "bypass": "*.supabase.co",
-            }
-        s = "http://" + s
-    m = re.match(r"^(https?|socks5)://(?:([^:@]+):([^@]+)@)?([^:/]+):(\d+)$", s, re.I)
-    if m:
-        proto, user, pw, host, port = m.groups()
-        cfg = {"server": f"{proto}://{host}:{port}", "bypass": "*.supabase.co"}
-        if user and pw:
-            cfg["username"] = user
-            cfg["password"] = pw
-        return cfg
-    return {"server": s, "bypass": "*.supabase.co"}
+
+    username = None
+    password = None
+    host_port = None
+
+    # Вариант 1: user:pass@ip:port
+    m_auth = re.search(r"([A-Za-z0-9_.-]+):([A-Za-z0-9_.-]+)@(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})", s)
+    if m_auth:
+        username, password, host_port = m_auth.group(1), m_auth.group(2), m_auth.group(3)
+    else:
+        # Вариант 2: ip:port:user:pass
+        m_colon = re.search(r"(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}):([A-Za-z0-9_.-]+):([A-Za-z0-9_.-]+)", s)
+        if m_colon:
+            host_port, username, password = m_colon.group(1), m_colon.group(2), m_colon.group(3)
+        else:
+            # Вариант 3: просто ip:port
+            m_ip = re.search(r"(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})", s)
+            if m_ip:
+                host_port = m_ip.group(1)
+
+    if not host_port:
+        return None
+
+    cfg = {
+        "server": f"http://{host_port}",
+        "bypass": "*.supabase.co",
+    }
+    if username and password:
+        cfg["username"] = username
+        cfg["password"] = password
+    return cfg
 
 
 # =====================================================================
@@ -906,7 +919,11 @@ async def main():
         if proxy_cfg:
             ctx_kwargs["proxy"] = proxy_cfg
 
-        context = await browser.new_context(**ctx_kwargs)
+        try:
+            context = await browser.new_context(**ctx_kwargs)
+        except Exception:
+            ctx_kwargs.pop("proxy", None)
+            context = await browser.new_context(**ctx_kwargs)
         await context.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
         )
@@ -980,3 +997,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+```
