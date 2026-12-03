@@ -115,17 +115,19 @@ def parse_playwright_proxy(raw_proxy: str | None) -> dict | None:
 
 
 # =====================================================================
-# 2. НОРМАЛИЗАЦИЯ БРЕНДОВ, НАЗВАНИЙ И ОЛЬФАКТОРНЫХ СЛОЁВ ПИРАМИДЫ
+# 2. НОРМАЛИЗАЦИЯ БРЕНДОВ, СЛАГОВ КАТАЛОГА И ОЛЬФАКТОРНЫХ СЛОЁВ ПИРАМИДЫ
 # =====================================================================
 FRAGRANTICA_BRAND_ALIASES = {
     "dr. gritti": "Gritti",
     "dr gritti": "Gritti",
     "francis kurkdjian": "Maison Francis Kurkdjian",
     "mfk": "Maison Francis Kurkdjian",
-    "kilian": "By Kilian",
-    "kilian paris": "By Kilian",
-    "widian aj arabia": "WIDIAN",
-    "aj arabia": "WIDIAN",
+    "kilian": "Kilian Paris",
+    "by kilian": "Kilian Paris",
+    "kilian paris": "Kilian Paris",
+    "widian aj arabia": "Aj Arabia WIDIAN",
+    "aj arabia": "Aj Arabia WIDIAN",
+    "widian": "Aj Arabia WIDIAN",
     "alexandre j.": "Alexandre.J",
     "alexandre j": "Alexandre.J",
     "stephane humbert lucas": "Stephane Humbert Lucas 777",
@@ -133,7 +135,130 @@ FRAGRANTICA_BRAND_ALIASES = {
     "paco rabanne": "Rabanne",
     "maison margiela": "Maison Martin Margiela",
     "designer shaik": "Shaik",
+    "initio": "Initio Parfums Prives",
+    "zoologist": "Zoologist Perfumes",
+    "nicolai": "Nicolai Parfumeur Createur",
+    "parfums de nicolai": "Nicolai Parfumeur Createur",
+    "Frederic Malle": "Editions de Parfums Frederic Malle",
 }
+
+AROMO_BRAND_SLUGS = {
+    "xerjoff": ["xeroff", "xerjoff"],
+    "dr. gritti": ["dr-gritti", "gritti"],
+    "dr gritti": ["dr-gritti", "gritti"],
+    "gritti": ["dr-gritti", "gritti"],
+    "francis kurkdjian": ["maison-francis-kurkdjian", "francis-kurkdjian"],
+    "maison francis kurkdjian": ["maison-francis-kurkdjian"],
+    "mfk": ["maison-francis-kurkdjian"],
+    "kilian": ["kilian", "by-kilian"],
+    "by kilian": ["kilian", "by-kilian"],
+    "kilian paris": ["kilian"],
+    "widian aj arabia": ["aj-arabia-widian", "widian"],
+    "aj arabia": ["aj-arabia-widian", "widian"],
+    "widian": ["aj-arabia-widian", "widian"],
+    "dolce & gabbana": ["dolcegabbana", "dolce-gabbana"],
+    "dolce gabbana": ["dolcegabbana", "dolce-gabbana"],
+    "alexandre j.": ["alexandre-j"],
+    "alexandre j": ["alexandre-j"],
+    "alexandre.j": ["alexandre-j"],
+    "designer shaik": ["shaik", "designer-shaik"],
+    "shaik": ["shaik"],
+    "zoologist": ["zoologist-perfumes", "zoologist"],
+    "zoologist perfumes": ["zoologist-perfumes"],
+    "initio": ["initio-parfums-prives", "initio"],
+    "initio parfums prives": ["initio-parfums-prives"],
+    "jo malone": ["jo-malone", "jo-malone-london"],
+    "jo malone london": ["jo-malone"],
+    "stephane humbert lucas": ["stephane-humbert-lucas-777", "stephane-humbert-lucas"],
+    "stephane humbert lucas 777": ["stephane-humbert-lucas-777"],
+    "thierry mugler": ["thierry-mugler", "mugler"],
+    "mugler": ["thierry-mugler", "mugler"],
+    "paco rabanne": ["paco-rabanne", "rabanne"],
+    "rabanne": ["paco-rabanne", "rabanne"],
+    "maison margiela": ["maison-martin-margiela", "maison-margiela"],
+    "maison martin margiela": ["maison-martin-margiela"],
+    "memo": ["memo", "memo-paris"],
+    "memo paris": ["memo", "memo-paris"],
+    "floraiku": ["flora-ku", "floraiku"],
+    "vilhelm parfumerie": ["vilhelm-parfumerie"],
+    "essential parfums": ["essential-parfums"],
+    "parfums de marly": ["parfums-de-marly"],
+    "marc-antoine barrois": ["marc-antoine-barrois"],
+    "marc antoine barrois": ["marc-antoine-barrois"],
+    "ex nihilo": ["ex-nihilo"],
+    "le labo": ["le-labo"],
+    "byredo": ["byredo"],
+    "amouage": ["amouage"],
+    "montale": ["montale"],
+    "mancera": ["mancera"],
+    "tiziana terenzi": ["tiziana-terenzi"],
+    "tom ford": ["tom-ford"],
+    "creed": ["creed"],
+    "fragrance du bois": ["fragrance-du-bois"],
+    "house of sillage": ["house-of-sillage", "the-trend-by-house-of-sillage"],
+    "les eaux primordiales": ["les-eaux-primordiales"],
+    "parfumerie particuliere": ["parfumerie-particuliere"],
+    "mendittorosa": ["mendittorosa"],
+    "jenny glow": ["jenny-glow"],
+    "la sultane de saba": ["la-sultane-de-saba"],
+    "keiko mecheri": ["keiko-mecheri"],
+    "boucheron": ["boucheron"],
+    "gucci": ["gucci"],
+    "ajmal": ["ajmal"],
+    "afnan": ["afnan"],
+    "brocard": ["brocard"],
+    "angeline": ["angeline"],
+    "issey miyake": ["issey-miyake"],
+    "attar collection": ["attar-collection"],
+    "lattafa": ["lattafa-perfumes", "lattafa"],
+    "lattafa perfumes": ["lattafa-perfumes", "lattafa"],
+    "armaf": ["armaf"],
+    "rasasi": ["rasasi"],
+    "roja dove": ["roja-parfums", "roja-dove"],
+    "roja parfums": ["roja-parfums", "roja-dove"],
+    "clive christian": ["clive-christian"],
+    "nasomatto": ["nasomatto"],
+    "orto parisi": ["orto-parisi"],
+    "serge lutens": ["serge-lutens"],
+    "diptyque": ["diptyque"],
+    "penhaligon's": ["penhaligons", "penhaligon-s"],
+    "penhaligons": ["penhaligons", "penhaligon-s"],
+    "l'artisan parfumeur": ["lartisan-parfumeur", "l-artisan-parfumeur"],
+    "juliette has a gun": ["juliette-has-a-gun"],
+    "escentric molecules": ["escentric-molecules"],
+    "BDK Parfums": ["bdk-parfums"],
+    "bdk parfums": ["bdk-parfums"],
+    "liquides imaginaires": ["les-liquides-imaginaires", "liquides-imaginaires"],
+    "les liquides imaginaires": ["les-liquides-imaginaires", "liquides-imaginaires"],
+    "etat libre d'orange": ["etat-libre-dorange", "etat-libre-d-orange"],
+    "acqua di parma": ["acqua-di-parma"],
+    "hermes": ["hermes"],
+    "chanel": ["chanel"],
+    "dior": ["christian-dior", "dior"],
+    "christian dior": ["christian-dior", "dior"],
+    "guerlain": ["guerlain"],
+    "givenchy": ["givenchy"],
+    "yves saint laurent": ["yves-saint-laurent"],
+    "giorgio armani": ["giorgio-armani"],
+    "prada": ["prada"],
+    "versace": ["versace"],
+    "valentino": ["valentino"],
+    "burberry": ["burberry"],
+    "bulgari": ["bvlgari", "bulgari"],
+    "bvlgari": ["bvlgari", "bulgari"],
+    "chloe": ["chloe"],
+    "lancome": ["lancome"],
+    "kenzo": ["kenzo"],
+    "narciso rodriguez": ["narciso-rodriguez"],
+    "carolina herrera": ["carolina-herrera"],
+    "jean paul gaultier": ["jean-paul-gaultier"],
+}
+
+# Глобальный кэш карточек брендов в памяти шарда:
+# Один раз открыв страницу бренда (например, Montale или Xerjoff), все 3 воркера
+# мгновенно находят остальные 50-250 ароматов этого бренда за 0 миллисекунд!
+BRAND_CATALOG_CACHE: dict[str, list[dict]] = {}
+BRAND_CATALOG_LOCKS: dict[str, asyncio.Lock] = {}
 
 
 def strip_accents(text: str) -> str:
@@ -146,6 +271,31 @@ def strip_accents(text: str) -> str:
             decomp = unicodedata.normalize("NFKD", ch)
             out.append("".join(c for c in decomp if not unicodedata.combining(c)))
     return "".join(out)
+
+
+def get_brand_slug_candidates(brand: str) -> list[str]:
+    b_low = strip_accents(brand).lower().strip()
+    candidates = []
+    if b_low in AROMO_BRAND_SLUGS:
+        candidates.extend(AROMO_BRAND_SLUGS[b_low])
+
+    b_no_dots = re.sub(r"[.'`’\"()]+", "", b_low).strip()
+    if b_no_dots in AROMO_BRAND_SLUGS:
+        for s in AROMO_BRAND_SLUGS[b_no_dots]:
+            if s not in candidates:
+                candidates.append(s)
+
+    # Авто-генерация слагов для любых остальных 15 900 брендов
+    slug_hyphen = re.sub(r"[^a-z0-9]+", "-", b_low).strip("-")
+    slug_compact = re.sub(r"[^a-z0-9]+", "", b_low).strip()
+    slug_no_amp = re.sub(r"[^a-z0-9]+", "-", b_low.replace("&", "")).strip("-")
+    slug_clean_apostrophe = re.sub(r"[^a-z0-9]+", "-", re.sub(r"['`’]", "", b_low)).strip("-")
+
+    for s in (slug_hyphen, slug_clean_apostrophe, slug_no_amp, slug_compact):
+        if s and len(s) >= 2 and s not in candidates:
+            candidates.append(s)
+
+    return candidates[:4]
 
 
 def clean_fragrantica_search_queries(brand: str, title: str) -> list[str]:
@@ -186,8 +336,9 @@ def normalize_tokens(text: str) -> list[str]:
         "eau", "de", "parfum", "toilette", "cologne", "extrait", "edp", "edt",
         "edc", "парфюмерная", "туалетная", "вода", "духи", "одеколон", "для",
         "женщин", "мужчин", "унисекс", "women", "men", "unisex", "spray",
-        "dr", "hos", "the", "of", "and", "la", "le", "les", "sur", "du",
-        "perfume", "water", "toilet", "extract",
+        "dr", "hos", "the", "of", "and", "la", "le", "les", "sur", "du", "des",
+        "perfume", "water", "toilet", "extract", "limited", "edition", "collection",
+        "for", "pour", "homme", "femme", "aamp", "amp",
     }
     return [
         w for w in clean.split()
@@ -196,44 +347,85 @@ def normalize_tokens(text: str) -> list[str]:
     ]
 
 
-def is_matching_perfume_card(
+def score_perfume_card_match(
     brand: str,
     title: str,
     candidate_title_or_url: str,
-) -> bool:
+    ignore_brand_check: bool = False,
+) -> float:
+    """
+    Возвращает оценку совпадения карточки аромата (0.0 = не подходит, > 0.0 = подходит).
+    """
     cand_raw = unquote(candidate_title_or_url)
     cand_raw = re.sub(r"-\d+(?:\.html|/|$)", " ", cand_raw, flags=re.I)
     cand_norm = re.sub(r"[^a-zа-я0-9]+", " ", strip_accents(cand_raw).lower())
     cand_words = set(cand_norm.split())
 
-    b_alias = FRAGRANTICA_BRAND_ALIASES.get(brand.lower().strip(), brand)
-    brand_tokens = list(set(normalize_tokens(brand) + normalize_tokens(b_alias)))
+    # Защита от мистов для волос, дезодорантов, лосьонов и твёрдых духов, если мы ищем обычный парфюм
+    orig_lower = strip_accents(f"{brand} {title}").lower()
+    ancillary_markers = ("hair mist", "hair-mist", "body mist", "deodorant", "solid perfume", "solid-perfume", "after shave", "shower gel")
+    for anc in ancillary_markers:
+        if anc not in orig_lower and anc in cand_raw.lower():
+            return 0.0
+    if "for gold apple" not in orig_lower and "for-gold-apple" in cand_raw.lower():
+        return 0.0
+
     title_clean = re.sub(r"(?i)^hos\s+", "", title).strip()
     title_tokens = normalize_tokens(title_clean)
-
     if not title_tokens:
-        return False
+        return 0.0
 
-    matched_title = sum(
-        1 for t in title_tokens
-        if t in cand_words or t in cand_norm or (t.isdigit() and str(int(t)) in cand_words)
-    )
-    required_title_matches = 1 if len(title_tokens) <= 2 else max(2, int(len(title_tokens) * 0.6))
-    if matched_title < required_title_matches:
-        return False
+    matched_title = 0
+    for t in title_tokens:
+        if t in cand_words or (len(t) >= 4 and t in cand_norm):
+            matched_title += 1
+        elif t.isdigit() and (str(int(t)) in cand_words or f"00{int(t)}" in cand_words):
+            matched_title += 1
 
-    if brand_tokens:
-        matched_brand = sum(1 for b in brand_tokens if b in cand_words or b in cand_norm)
-        if matched_brand == 0:
-            return False
+    if len(title_tokens) == 1:
+        required_matches = 1
+    elif len(title_tokens) == 2:
+        required_matches = 1 if len(title_tokens[0]) >= 5 else 2
+    elif len(title_tokens) <= 4:
+        required_matches = 2
+    else:
+        required_matches = max(2, int(len(title_tokens) * 0.5))
 
-    strict_flankers = ["intense", "elixir", "absolu", "extrait", "extreme", "sport"]
-    orig_lower = strip_accents(f"{brand} {title}").lower()
+    if matched_title < required_matches:
+        return 0.0
+
+    if not ignore_brand_check:
+        b_alias = FRAGRANTICA_BRAND_ALIASES.get(brand.lower().strip(), brand)
+        brand_slugs = get_brand_slug_candidates(brand)
+        brand_tokens = list(set(normalize_tokens(brand) + normalize_tokens(b_alias)))
+        for sl in brand_slugs:
+            brand_tokens.extend(sl.split("-"))
+        brand_tokens = [bt for bt in set(brand_tokens) if len(bt) >= 2]
+        if brand_tokens:
+            matched_brand = sum(1 for b in brand_tokens if b in cand_words or b in cand_norm)
+            if matched_brand == 0:
+                return 0.0
+
+    strict_flankers = ["intense", "elixir", "absolu", "extreme", "sport", "cologne", "noir", "blanche", "rouge"]
     for fm in strict_flankers:
-        if (fm in orig_lower) != (fm in cand_words):
-            return False
+        if (fm in orig_lower.split()) != (fm in cand_words):
+            # Разрешаем несовпадение только если у карточки длинное составное название (5+ слов)
+            if len(title_tokens) < 5:
+                return 0.0
 
-    return True
+    ratio = matched_title / max(1, len(title_tokens))
+    # Бонус за более точное совпадение без лишних слов фланкеров
+    penalty = max(0, len(cand_words) - len(title_tokens) - 6) * 0.03
+    return round(matched_title * 2.0 + ratio - penalty, 3)
+
+
+def is_matching_perfume_card(
+    brand: str,
+    title: str,
+    candidate_title_or_url: str,
+    ignore_brand_check: bool = False,
+) -> bool:
+    return score_perfume_card_match(brand, title, candidate_title_or_url, ignore_brand_check=ignore_brand_check) > 0.0
 
 
 def clean_note_name(raw_note: str) -> str:
@@ -246,7 +438,7 @@ def clean_note_name(raw_note: str) -> str:
         "голосовать", "ингредиент", "показать", "скрыть", "пирамида",
         "верхние ноты", "средние ноты", "ноты сердца", "базовые ноты",
         "ноты аромата", "fragrantica", "aromo", "фото", "реклама", "купить",
-        "композиции", "аккорд",
+        "композиции", "аккорд", "состав",
     ]
     if any(f == lower or lower.startswith(f + " ") for f in forbidden):
         return ""
@@ -262,7 +454,7 @@ TOP_NOTE_KEYWORDS = [
     "черная смородина", "смородина", "малина", "клубника", "ежевика",
     "ананас", "манго", "маракуйя", "персик", "абрикос", "слива", "вишня",
     "инжир", "гранат", "кокос", "лаванда", "розмарин", "чабрец", "полынь",
-    "озон", "морск", "водян", "аква", "зелен", "трав",
+    "озон", "морск", "водян", "аква", "зелен", "трав", "кипарис",
 ]
 
 BASE_NOTE_KEYWORDS = [
@@ -271,7 +463,7 @@ BASE_NOTE_KEYWORDS = [
     "пачули", "уд", "агар", "гваяк", "дубовый мох", "мох", "кожа", "замша",
     "ладан", "мирра", "бензоин", "лабданум", "опопонакс", "смол", "бальзам",
     "табак", "дым", "карамель", "пралине", "шоколад", "какао", "кофе",
-    "древесн", "пудр", "берез",
+    "древесн", "пудр", "берез", "солод", "амбретта",
 ]
 
 
@@ -322,141 +514,213 @@ def classify_flat_notes_into_three_tiers(notes_ordered_by_size: list[str]) -> di
     }
 
 
-def extract_note_pixel_weight_from_dom(a_tag) -> float:
-    best_px = 0.0
-    nodes_to_check = [a_tag]
-    if a_tag.parent:
-        nodes_to_check.append(a_tag.parent)
-        if a_tag.parent.parent:
-            nodes_to_check.append(a_tag.parent.parent)
-    nodes_to_check.extend(a_tag.find_all(["img", "div", "span"]))
-    if a_tag.parent:
-        nodes_to_check.extend(a_tag.parent.find_all(["img", "div", "span"]))
-
-    for node in nodes_to_check:
-        if not hasattr(node, "get"):
-            continue
-        style_str = str(node.get("style") or "")
-        for m in re.finditer(r"(?:width|height)\s*:\s*(\d+(?:\.\d+)?)\s*(px|rem|em)", style_str, re.I):
-            val = float(m.group(1))
-            unit = m.group(2).lower()
-            px = val * 16.0 if unit in ("rem", "em") else val
-            if 15.0 <= px <= 300.0 and px > best_px:
-                best_px = px
-        for attr in ("width", "height", "data-votes", "data-weight"):
-            raw_v = str(node.get(attr) or "").strip()
-            m_num = re.match(r"^(\d+(?:\.\d+)?)", raw_v)
-            if m_num:
-                val = float(m_num.group(1))
-                if val > best_px and val <= 500.0:
-                    best_px = val
-
-    return best_px if best_px > 0 else 50.0
-
-
 # =====================================================================
-# 3. ПОИСК И ПАРСИНГ КАРТОЧКИ ЭНЦИКЛОПЕДИИ (AROMO.RU + FRAGRANTICA.RU)
-#    На серверах GitHub Actions Fragrantica блокирует headless-браузеры через Cloudflare Turnstile
-#    и закрыта в robots.txt (Disallow: /perfume/), поэтому мы используем двойной движок:
-#    1) Прямой поиск по крупнейшей русскоязычной энциклопедии Aromo.ru (284 600 ароматов, 0 блокировок Cloudflare,
-#       точные 3-уровневые пирамиды, проценты голосов пользователей за каждую ноту и живые отзывы парфманьяков)
-#    2) Прямой фолбэк на Fragrantica.ru
+# 3. УМНЫЙ ПОИСК КАРТОЧКИ ЭНЦИКЛОПЕДИИ БЕЗ КАПЧ И ЛИМИТОВ
+#    1) Прямой обход и кэширование каталога бренда https://aromo.ru/brands/<slug>/
+#       (с автоматическим раскрытием кнопки «Показать ещё N ароматов»)
+#    2) Живой поиск через поисковую строку в шапке Aromo.ru
+#    3) Фолбэк через DuckDuckGo HTML / Yahoo / Bing
 # =====================================================================
+async def _extract_fragrance_links_from_current_page(page) -> list[dict]:
+    try:
+        links = await page.evaluate(
+            r"""() => {
+                const out = [];
+                const seen = new Set();
+                for (const a of document.querySelectorAll('a[href*="/fragrance/"], a[href*="/duhi_"]')) {
+                    const h = (a.href || a.getAttribute('href') || '').split('?')[0].split('#')[0];
+                    if (!h || seen.has(h)) continue;
+                    seen.add(h);
+                    const card = a.closest('article, [class*="card"], [class*="item"], li, div') || a;
+                    const txt = (a.innerText || a.getAttribute('title') || card.innerText || '').replace(/\s+/g, ' ').trim();
+                    out.push({ href: h, text: txt.slice(0, 240) });
+                }
+                return out;
+            }"""
+        )
+        return links or []
+    except Exception:
+        return []
+
+
+async def get_or_load_brand_catalog_links(page, brand: str) -> list[dict]:
+    b_key = strip_accents(brand).lower().strip()
+    if not b_key:
+        return []
+
+    if b_key not in BRAND_CATALOG_LOCKS:
+        BRAND_CATALOG_LOCKS[b_key] = asyncio.Lock()
+
+    async with BRAND_CATALOG_LOCKS[b_key]:
+        if b_key in BRAND_CATALOG_CACHE:
+            return BRAND_CATALOG_CACHE[b_key]
+
+        slugs = get_brand_slug_candidates(brand)
+        collected: list[dict] = []
+
+        for slug in slugs:
+            brand_url = f"https://aromo.ru/brands/{slug}/"
+            try:
+                resp = await page.goto(brand_url, timeout=22000, wait_until="domcontentloaded")
+                if not resp or resp.status >= 400:
+                    continue
+                await page.wait_for_timeout(700)
+
+                # Кликаем «Показать ещё ... ароматов» до 6 раз, чтобы раскрыть весь каталог бренда (до 300+ духов)
+                for _ in range(6):
+                    clicked = await page.evaluate(
+                        r"""() => {
+                            const candidates = Array.from(document.querySelectorAll('a, button, span, div'));
+                            for (const el of candidates) {
+                                const t = (el.innerText || '').trim().toLowerCase();
+                                if (t.startsWith('показать ещ') && t.includes('аромат') && t.length < 45) {
+                                    el.click();
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }"""
+                    )
+                    if not clicked:
+                        break
+                    await page.wait_for_timeout(900)
+
+                links = await _extract_fragrance_links_from_current_page(page)
+                if len(links) >= 2:
+                    collected = links
+                    break
+            except Exception:
+                continue
+
+        BRAND_CATALOG_CACHE[b_key] = collected
+        return collected
+
+
 async def find_encyclopedia_perfume_url(page, brand: str, title: str) -> str | None:
+    if not title or title.lower().strip() in ("нет в наличии", "out of stock", "парфюмерная вода"):
+        return None
+
+    # Канал 1: Мгновенный поиск по каталогу бренда на Aromo.ru (0 блокировок, кэшируется для всех духов бренда!)
+    brand_links = await get_or_load_brand_catalog_links(page, brand)
+    if brand_links:
+        best_url = None
+        best_score = 0.0
+        for item in brand_links:
+            href = item.get("href") or ""
+            txt = item.get("text") or ""
+            full_u = urljoin("https://aromo.ru", href)
+            sc = score_perfume_card_match(brand, title, f"{txt} {full_u}", ignore_brand_check=True)
+            if sc > best_score:
+                best_score = sc
+                best_url = full_u
+        if best_url and best_score > 0:
+            return best_url
+
     queries = clean_fragrantica_search_queries(brand, title)
 
-    # Канал 1: Прямой поиск на Aromo.ru (https://aromo.ru/search?q=...)
-    for q in queries:
-        try:
-            aromo_search_url = f"https://aromo.ru/search?q={quote_plus(q)}"
-            await page.goto(aromo_search_url, timeout=22000, wait_until="domcontentloaded")
-            await page.wait_for_timeout(1000)
-
-            # Если сразу произошёл редирект на карточку аромата
-            if "/fragrance/" in page.url or "/duhi_" in page.url:
-                return page.url.split("?")[0]
-
-            links = await page.evaluate(
-                r"""() => {
-                    const out = [];
-                    const seen = new Set();
-                    for (const a of document.querySelectorAll('a[href*="/fragrance/"], a[href*="/duhi_"]')) {
-                        const h = (a.href || a.getAttribute('href') || '').split('?')[0].split('#')[0];
-                        if (!h || seen.has(h)) continue;
-                        seen.add(h);
-                        const card = a.closest('article, [class*="card"], [class*="item"], div') || a;
-                        out.push({ href: h, text: (card.innerText || a.innerText || a.getAttribute('title') || '').replace(/\s+/g, ' ').trim() });
-                    }
-                    return out;
-                }"""
-            )
-            for item in (links or []):
-                href = item.get("href") or ""
-                txt = item.get("text") or ""
-                full_u = urljoin("https://aromo.ru", href)
-                if is_matching_perfume_card(brand, title, f"{txt} {full_u}"):
-                    return full_u
-        except Exception:
-            pass
-
-    # Канал 2: Поиск карточки через Yahoo Search (aromo.ru/fragrance полностью открыт для индексации!)
+    # Канал 2: Живой поиск через поисковую форму на Aromo.ru (или ?q=...)
     for q in queries[:2]:
-        try:
-            yahoo_url = f"https://search.yahoo.com/search?p={quote_plus('site:aromo.ru/fragrance ' + q)}"
-            await page.goto(yahoo_url, timeout=20000, wait_until="domcontentloaded")
-            await page.wait_for_timeout(1000)
-            html = await page.content()
-            soup = BeautifulSoup(html, "html.parser")
-            for a in soup.select("a[href]"):
-                raw_h = a.get("href") or ""
-                if "RU=" in raw_h:
-                    m_ru = re.search(r"RU=([^/]+)", raw_h)
-                    if m_ru:
-                        raw_h = unquote(m_ru.group(1))
-                else:
-                    raw_h = unquote(raw_h)
-                if "aromo.ru/fragrance/" in raw_h:
-                    clean_u = raw_h.split("?")[0].split("#")[0]
-                    text_and_url = f"{a.get_text(' ', strip=True)} {clean_u}"
-                    if is_matching_perfume_card(brand, title, text_and_url):
-                        return clean_u
-        except Exception:
-            pass
+        for search_path in (
+            f"https://aromo.ru/search/?q={quote_plus(q)}",
+            f"https://aromo.ru/?q={quote_plus(q)}",
+        ):
+            try:
+                await page.goto(search_path, timeout=20000, wait_until="domcontentloaded")
+                await page.wait_for_timeout(800)
 
-    # Канал 3: Поиск карточки через Bing (site:aromo.ru/fragrance)
+                if "/fragrance/" in page.url or "/duhi_" in page.url:
+                    return page.url.split("?")[0]
+
+                # Если на странице есть поле поиска, пробуем ввести запрос для вызова живой подсказки
+                await page.evaluate(
+                    r"""(queryText) => {
+                        const inp = document.querySelector('input[type="search"], input[name="q"], input[placeholder*="Поиск"], input[placeholder*="поиск"]');
+                        if (inp) {
+                            inp.focus();
+                            inp.value = queryText;
+                            inp.dispatchEvent(new Event('input', { bubbles: true }));
+                            inp.dispatchEvent(new Event('keyup', { bubbles: true }));
+                        }
+                    }""",
+                    q,
+                )
+                await page.wait_for_timeout(900)
+
+                links = await _extract_fragrance_links_from_current_page(page)
+                best_url = None
+                best_score = 0.0
+                for item in links:
+                    full_u = urljoin("https://aromo.ru", item.get("href") or "")
+                    txt = item.get("text") or ""
+                    sc = score_perfume_card_match(brand, title, f"{txt} {full_u}")
+                    if sc > best_score:
+                        best_score = sc
+                        best_url = full_u
+                if best_url:
+                    return best_url
+            except Exception:
+                pass
+
+    # Канал 3: Поиск через DuckDuckGo HTML / Yahoo / Bing
     for q in queries[:1]:
-        try:
-            bing_url = f"https://www.bing.com/search?q={quote_plus('site:aromo.ru/fragrance ' + q)}"
-            await page.goto(bing_url, timeout=20000, wait_until="domcontentloaded")
-            await page.wait_for_timeout(1000)
-            html = await page.content()
-            soup = BeautifulSoup(html, "html.parser")
-            for a in soup.select("a[href*='aromo.ru/fragrance/']"):
-                href = (a.get("href") or "").split("?")[0].split("#")[0]
-                text_and_url = f"{a.get_text(' ', strip=True)} {href}"
-                if is_matching_perfume_card(brand, title, text_and_url):
-                    return href
-        except Exception:
-            pass
+        search_engines = [
+            f"https://html.duckduckgo.com/html/?q={quote_plus('site:aromo.ru/fragrance ' + q)}",
+            f"https://search.yahoo.com/search?p={quote_plus('site:aromo.ru/fragrance ' + q)}",
+            f"https://www.bing.com/search?q={quote_plus('site:aromo.ru/fragrance ' + q)}",
+        ]
+        for engine_url in search_engines:
+            try:
+                await page.goto(engine_url, timeout=18000, wait_until="domcontentloaded")
+                await page.wait_for_timeout(800)
+                html = await page.content()
+                soup = BeautifulSoup(html, "html.parser")
+                best_url = None
+                best_score = 0.0
+                for a in soup.select("a[href]"):
+                    raw_h = a.get("href") or ""
+                    if "uddg=" in raw_h:
+                        m_ddg = re.search(r"uddg=([^&]+)", raw_h)
+                        if m_ddg:
+                            raw_h = unquote(m_ddg.group(1))
+                    elif "RU=" in raw_h:
+                        m_ru = re.search(r"RU=([^/]+)", raw_h)
+                        if m_ru:
+                            raw_h = unquote(m_ru.group(1))
+                    else:
+                        raw_h = unquote(raw_h)
+                    if "aromo.ru/fragrance/" in raw_h:
+                        clean_u = raw_h.split("?")[0].split("#")[0]
+                        text_and_url = f"{a.get_text(' ', strip=True)} {clean_u}"
+                        sc = score_perfume_card_match(brand, title, text_and_url)
+                        if sc > best_score:
+                            best_score = sc
+                            best_url = clean_u
+                if best_url:
+                    return best_url
+            except Exception:
+                pass
 
     return None
 
 
+# =====================================================================
+# 4. ПАРСИНГ 3-УРОВНЕВОЙ ПИРАМИДЫ НОТ (С ПРОЦЕНТАМИ ГОЛОСОВ) И ВСЕХ ОТЗЫВОВ
+# =====================================================================
 def parse_aromo_pyramid_and_reviews(html_content: str) -> tuple[dict | None, list[dict]]:
     """
     Разбирает страницу энциклопедии Aromo.ru:
     1) Извлекает 3-уровневую пирамиду («... образуют стартовый аккорд композиции, в сердце ─ ...; базу составляют ...»);
-    2) Считывает проценты голосов пользователей за каждую ноту («Пачули 14%», «Мускус 13%» и т.д.)
+    2) Считывает проценты голосов пользователей за каждую ноту («27% Цитрусовые ноты», «18% Грейпфрут» и т.д.)
        и сортирует ноты внутри каждого уровня по силе звучания (голосам пользователей);
-    3) Если пирамида дана единым списком («Композицию составляют следующие ноты и аккорды: ...»),
-       раскладывает её на Верхние ноты, Ноты сердца и Базовые ноты с учётом голосов;
-    4) Извлекает реальные отзывы парфманьяков («Отзывы об аромате»).
+    3) Если пирамида дана единым списком («Композицию составляют следующие ноты и аккорды: ...» или в блоке FAQ
+       «Состав композиции ...: ...»), раскладывает её на Верхние ноты, Ноты сердца и Базовые ноты с учётом голосов;
+    4) Извлекает реальные отзывы парфманьяков («Отзывы об аромате») и обзоры парфюмерных критиков («Отзывы экспертов»).
     """
     soup = BeautifulSoup(html_content, "html.parser")
     full_text = soup.get_text("\n", strip=True)
     flat_space_text = re.sub(r"\s+", " ", full_text)
 
-    # 1. Считываем проценты голосов пользователей за ноты ("21% Грейпфрут" или "Пачули 14%")
+    # 1. Считываем проценты голосов пользователей за ноты ("27% Цитрусовые ноты" или "Кумкват 25%")
     note_votes: dict[str, int] = {}
     for m_v1 in re.finditer(r"(\d{1,3})\s*%\s*([А-Яа-яЁё][А-Яа-яЁё\s\-]{1,32})", full_text):
         pct = int(m_v1.group(1))
@@ -470,6 +734,16 @@ def parse_aromo_pyramid_and_reviews(html_content: str) -> tuple[dict | None, lis
         if 1 <= pct <= 100 and len(n_key) >= 2:
             note_votes[n_key] = max(note_votes.get(n_key, 0), pct)
 
+    def get_note_vote_score(note_name: str) -> int:
+        nk = note_name.lower().replace("ё", "е").strip()
+        if nk in note_votes:
+            return note_votes[nk]
+        root = nk[:5] if len(nk) >= 5 else nk
+        for k, v in note_votes.items():
+            if nk in k or k in nk or (len(root) >= 4 and k.startswith(root)):
+                return v
+        return 0
+
     def split_and_sort_notes(raw_chunk: str) -> list[str]:
         cleaned = re.sub(r"\([^)]*\)", "", raw_chunk)
         parts = re.split(r"\s*(?:,|\bи\b)\s*", cleaned)
@@ -478,11 +752,7 @@ def parse_aromo_pyramid_and_reviews(html_content: str) -> tuple[dict | None, lis
             cn = clean_note_name(p)
             if cn and cn not in notes_list:
                 notes_list.append(cn)
-        # Сортируем по проценту голосов пользователей (по убыванию), сохраняя исходный порядок при равных голосах
-        return sorted(
-            notes_list,
-            key=lambda n: -note_votes.get(n.lower().replace("ё", "е"), 0),
-        )
+        return sorted(notes_list, key=lambda n: -get_note_vote_score(n))
 
     top_notes: list[str] = []
     heart_notes: list[str] = []
@@ -490,18 +760,31 @@ def parse_aromo_pyramid_and_reviews(html_content: str) -> tuple[dict | None, lis
 
     # Вариант А: полная 3-уровневая формула "Состав композиции ... образуют стартовый аккорд ..., в сердце ─ ...; базу составляют ..."
     m_three = re.search(
-        r"Состав\s+композиции[\s.:]*([^.]{2,220}?)\s+образу[ею]т\s+стартовый\s+аккорд\s+композиции,\s*в\s+сердце\s*[─—\-:]+\s*([^;]{2,220}?)\s*;\s*базу\s+составля[ею]т\s+([^.]{2,220})\.",
+        r"Состав\s+композиции[\s.:]*([^.]{2,240}?)\s+образу[ею]т\s+стартовый\s+аккорд(?:\s+композиции)?,\s*в\s+сердце\s*[─—\-:]+\s*([^;.]{2,240}?)\s*(?:;\s*базу\s+составля[ею]т\s+([^.]{2,240}))?\.",
         flat_space_text,
         re.IGNORECASE,
     )
     if m_three:
         top_notes = split_and_sort_notes(m_three.group(1))
         heart_notes = split_and_sort_notes(m_three.group(2))
-        base_notes = split_and_sort_notes(m_three.group(3))
-    else:
-        # Вариант Б: двухъярусная формула или единый список ("Композицию составляют следующие ноты и аккорды: ...")
+        if m_three.group(3):
+            base_notes = split_and_sort_notes(m_three.group(3))
+
+    # Вариант Б: двухъярусная формула ("Стартовый аккорд ...; базу составляют ...")
+    if not (top_notes or heart_notes or base_notes):
+        m_two = re.search(
+            r"Состав\s+композиции[\s.:]*([^.]{2,240}?)\s+образу[ею]т\s+стартовый\s+аккорд[^;]{0,40};\s*базу\s+составля[ею]т\s+([^.]{2,240})\.",
+            flat_space_text,
+            re.IGNORECASE,
+        )
+        if m_two:
+            top_notes = split_and_sort_notes(m_two.group(1))
+            base_notes = split_and_sort_notes(m_two.group(2))
+
+    # Вариант В: единый список ("Композицию составляют следующие ноты и аккорды: ..." или FAQ "Состав композиции Brand Title: нота1, нота2.")
+    if not (top_notes or heart_notes or base_notes):
         m_flat = re.search(
-            r"(?:Композицию\s+составляют\s+следующие\s+ноты(?:\s+и\s+аккорды)?|Состав\s+композиции\s+[^:]{2,80})\s*:\s*([^.]{3,260})\.",
+            r"(?:Композицию\s+составляют\s+следующие\s+ноты(?:\s+и\s+аккорды)?|Состав\s+композиции\s+[^:.\n]{2,90})\s*:\s*([^.]{3,280})\.",
             flat_space_text,
             re.IGNORECASE,
         )
@@ -513,6 +796,19 @@ def parse_aromo_pyramid_and_reviews(html_content: str) -> tuple[dict | None, lis
                 heart_notes = classified["heart_notes"]
                 base_notes = classified["base_notes"]
 
+    # Вариант Г: если текстового описания нет, собираем ноты напрямую из блока голосования ("Основные ноты")
+    if not (top_notes or heart_notes or base_notes) and note_votes:
+        voted_notes_sorted = [
+            clean_note_name(k)
+            for k, _ in sorted(note_votes.items(), key=lambda item: -item[1])
+        ]
+        voted_notes_sorted = [n for n in voted_notes_sorted if n]
+        if voted_notes_sorted:
+            classified = classify_flat_notes_into_three_tiers(voted_notes_sorted)
+            top_notes = classified["top_notes"]
+            heart_notes = classified["heart_notes"]
+            base_notes = classified["base_notes"]
+
     pyramid = None
     if top_notes or heart_notes or base_notes:
         pyramid = {
@@ -521,38 +817,90 @@ def parse_aromo_pyramid_and_reviews(html_content: str) -> tuple[dict | None, lis
             "base_notes": base_notes[:10],
         }
 
-    # 2. Извлекаем реальные отзывы парфманьяков ("Автор ДД.ММ.ГГГГ в ЧЧ:ММ ... Ответить")
+    # 2. Извлекаем реальные отзывы парфманьяков ("Отзывы об аромате") и критиков ("Отзывы экспертов")
     reviews: list[dict] = []
     seen_fps = set()
 
-    # Убираем блок "Частые вопросы" внизу, чтобы он не попадал в конец последнего отзыва
+    # Убираем блок "Частые вопросы" и "Похожие ароматы" внизу, чтобы они не прилипали к последнему отзыву
     reviews_zone = full_text
-    if "Отзывы об аромате" in reviews_zone:
-        reviews_zone = reviews_zone.split("Отзывы об аромате", 1)[1]
-    for cut_marker in ("Частые вопросы", "Похожие ароматы", "Популярные ароматы бренда"):
-        if cut_marker in reviews_zone:
+    if "Отзывы экспертов" in reviews_zone:
+        reviews_zone = "Отзывы экспертов\n" + reviews_zone.split("Отзывы экспертов", 1)[1]
+    elif "Отзывы об аромате" in reviews_zone:
+        reviews_zone = "Отзывы об аромате\n" + reviews_zone.split("Отзывы об аромате", 1)[1]
+
+    for cut_marker in (
+        "Частые вопросы",
+        "Похожие ароматы",
+        "Популярные ароматы бренда",
+        "Показать ещё",
+        "Напишите свой отзыв",
+    ):
+        if cut_marker in reviews_zone and not cut_marker.startswith("Напишите"):
             reviews_zone = reviews_zone.split(cut_marker, 1)[0]
 
-    pattern_rev = re.compile(
-        r"([А-Яа-яЁёA-Za-z0-9_.\-'\s]{2,36}?)\s+(\d{2}\.\d{2}\.\d{4}\s+в\s+\d{2}:\d{2})\.?\s+(.+?)(?=\n\s*Ответить|\n\s*\d+\.?\s*\n\s*\d+\.?|\Z)",
-        re.DOTALL,
-    )
+    # Универсальный поиск каждого таймстемпа отзыва: "ДД.ММ.ГГГГ в ЧЧ:ММ"
+    ts_matches = list(re.finditer(r"(\d{2}\.\d{2}\.\d{4}\s+в\s+\d{2}:\d{2})", reviews_zone))
+    ui_noise_lines = {
+        "ответить", "ещё", "еще", "фильтр +", "фильтр", "лайк", "был", "есть", "хочу",
+        "напишите свой отзыв...", "напишите свой отзыв", "оценить аромат", "по популярности",
+        "сортировка:", "отзывы экспертов", "отзывы об аромате", "свернуть", "читать полностью...",
+    }
 
-    for m_r in pattern_rev.finditer(reviews_zone):
-        raw_author = m_r.group(1).strip().split("\n")[-1].strip()
-        raw_body = m_r.group(3).strip()
-        # Убираем счётчики лайков/ответов в конце
-        raw_body = re.sub(r"(?:Ответить|\b\d+\.)\s*$", "", raw_body).strip()
-        clean_body = re.sub(r"\s+", " ", raw_body).strip()
+    for idx, m_ts in enumerate(ts_matches):
+        # Автор находится непосредственно перед датой
+        prefix_start = ts_matches[idx - 1].end() if idx > 0 else max(0, m_ts.start() - 250)
+        prefix_chunk = reviews_zone[prefix_start:m_ts.start()].strip()
+        prefix_lines = [ln.strip(" .:") for ln in prefix_chunk.split("\n") if ln.strip(" .:")]
 
-        if len(clean_body) < 35 or len(clean_body) > 1100:
+        author = "Парфманьяк"
+        for cand_ln in reversed(prefix_lines):
+            low_ln = cand_ln.lower()
+            if low_ln in ui_noise_lines or low_ln.isdigit():
+                continue
+            if any(k in low_ln for k in ("звезд", "оценк", "отзыв", "сортировка", "напишите")):
+                continue
+            if 2 <= len(cand_ln) <= 42:
+                author = cand_ln
+                break
+
+        # Текст отзыва находится между текущей датой и следующей датой (или концом блока отзывов)
+        body_start = m_ts.end()
+        if idx + 1 < len(ts_matches):
+            next_ts_start = ts_matches[idx + 1].start()
+            next_prefix = reviews_zone[body_start:next_ts_start]
+            if "\n" in next_prefix:
+                body_raw = next_prefix.rsplit("\n", 1)[0]
+            else:
+                body_raw = next_prefix
+        else:
+            body_raw = reviews_zone[body_start:]
+
+        # Очищаем текст отзыва от кнопок "Ответить", лайков и заголовков других секций
+        if "Ответить" in body_raw:
+            body_raw = body_raw.split("Ответить", 1)[0]
+        for stop_phrase in ("Состав композиции", "Официальный сайт бренда", "Пирамида композиции", "Отзывы об аромате"):
+            if stop_phrase in body_raw:
+                body_raw = body_raw.split(stop_phrase, 1)[0]
+
+        body_lines = []
+        for ln in body_raw.split("\n"):
+            s_ln = ln.strip()
+            if not s_ln:
+                continue
+            low_s = s_ln.lower()
+            if low_s in ui_noise_lines or re.match(r"^\d+\.?$", s_ln):
+                continue
+            body_lines.append(s_ln)
+
+        clean_body = re.sub(r"\s+", " ", " ".join(body_lines)).strip(" .")
+        if len(clean_body) < 25 or len(clean_body) > 1200:
             continue
-        if any(bad in clean_body.lower() for bad in ("напишите свой отзыв", "сортировка:", "оценить аромат")):
+        if any(bad in clean_body.lower() for bad in ("напишите свой отзыв", "сортировка:", "1 звезда 0%")):
             continue
 
-        author = re.sub(r"[\|\[\]]+", " ", raw_author).strip() or "Парфманьяк"
+        author = re.sub(r"[\|\[\]]+", " ", author).strip() or "Парфманьяк"
         if author.lower() in ("ответить", "ещё", "фильтр", "гость"):
-            author = "Парфманьяк"
+            author = "Гость Aromo" if author.lower() == "гость" else "Парфманьяк"
 
         fp = re.sub(r"\s+", " ", clean_body.lower())[:80]
         if not fp or fp in seen_fps:
@@ -565,14 +913,14 @@ def parse_aromo_pyramid_and_reviews(html_content: str) -> tuple[dict | None, lis
             "rating": 5,
             "text": clean_body[:850],
         })
-        if len(reviews) >= 15:
+        if len(reviews) >= 20:
             break
 
     return pyramid, reviews
 
 
 # =====================================================================
-# 5. БЕЗОПАСНОЕ СОХРАНЕНИЕ В SUPABASE (ОЧИСТКА МАГАЗИННЫХ ОТЗЫВОВ + ДОБАВЛЕНИЕ НОВЫХ)
+# 5. БЕЗОПАСНОЕ СОХРАНЕНИЕ В SUPABASE (ПОЛНАЯ ОЧИСТКА МАГАЗИННЫХ ОТЗЫВОВ + ДОБАВЛЕНИЕ НОВЫХ)
 # =====================================================================
 def purge_old_store_reviews_from_db():
     try:
@@ -582,21 +930,29 @@ def purge_old_store_reviews_from_db():
             .eq("volume", "REVIEW")
             .neq("store_name", "fragrantica")
         )
-        ex_store_revs = safe_db(
-            supabase.table("perfume_reviews")
-            .select("id, comment")
-            .ilike("comment", "[SRC:%")
-            .limit(3000)
-        )
-        del_ids = [
-            r["id"]
-            for r in ((ex_store_revs.data if ex_store_revs and hasattr(ex_store_revs, "data") else []) or [])
-            if not str(r.get("comment") or "").lower().startswith("[src:fragrantica|")
-        ]
-        for i in range(0, len(del_ids), 100):
-            safe_db(supabase.table("perfume_reviews").delete().in_("id", del_ids[i : i + 100]))
-        if del_ids:
-            print(f"🧹 Очищено старых магазинных отзывов: {len(del_ids)} шт.")
+        total_purged = 0
+        for _ in range(15):
+            ex_store_revs = safe_db(
+                supabase.table("perfume_reviews")
+                .select("id, comment")
+                .ilike("comment", "[SRC:%")
+                .limit(1000)
+            )
+            rows = (ex_store_revs.data if ex_store_revs and hasattr(ex_store_revs, "data") else []) or []
+            del_ids = [
+                r["id"]
+                for r in rows
+                if not str(r.get("comment") or "").lower().startswith("[src:fragrantica|")
+            ]
+            if not del_ids:
+                break
+            for i in range(0, len(del_ids), 100):
+                safe_db(supabase.table("perfume_reviews").delete().in_("id", del_ids[i : i + 100]))
+            total_purged += len(del_ids)
+            if len(rows) < 1000:
+                break
+        if total_purged > 0:
+            print(f"🧹 Очищено старых магазинных отзывов: {total_purged} шт.")
     except Exception:
         pass
 
@@ -706,7 +1062,7 @@ def save_fragrantica_data_safely(
 
 
 # =====================================================================
-# 6. ШАРДИРОВАННАЯ ЗАГРУЗКА ОЧЕРЕДИ АРОМАТОВ И МНОГОПОТОЧНЫЙ ВОРКЕР (ДЛЯ ВСЕХ 10 000+ ДУХОВ)
+# 6. ШАРДИРОВАННАЯ ЗАГРУЗКА ОЧЕРЕДИ АРОМАТОВ И МНОГОПОТОЧНЫЙ ВОРКЕР (ДЛЯ ВСЕХ 10 500+ ДУХОВ)
 # =====================================================================
 def fetch_perfumes_batch_from_db(start_offset: int = 0, max_batch: int = 700, search_query: str = "") -> list[dict]:
     if search_query:
@@ -752,7 +1108,7 @@ async def sync_worker(worker_id: int, queue: asyncio.Queue, context, total_count
             break
 
         try:
-            if processed_since_recycle >= 20 or page.is_closed():
+            if processed_since_recycle >= 15 or page.is_closed():
                 try:
                     if not page.is_closed():
                         await page.close()
@@ -778,12 +1134,30 @@ async def sync_worker(worker_id: int, queue: asyncio.Queue, context, total_count
             if not enc_url:
                 print(f"⚪ [{idx}/{total_count}] {brand} — {title}: карточка не найдена")
                 queue.task_done()
-                await asyncio.sleep(random.uniform(0.5, 1.0))
+                await asyncio.sleep(random.uniform(0.3, 0.7))
                 continue
 
             if page.url.split("?")[0] != enc_url.split("?")[0]:
                 await page.goto(enc_url, timeout=25000, wait_until="domcontentloaded")
-                await page.wait_for_timeout(1000)
+                await page.wait_for_timeout(900)
+
+            # Если на карточке есть кнопка «Показать ещё ... отзывов», раскрываем её, чтобы забрать максимум отзывов
+            try:
+                await page.evaluate(
+                    r"""() => {
+                        for (const el of document.querySelectorAll('a, button, span, div')) {
+                            const t = (el.innerText || '').trim().toLowerCase();
+                            if (t.startsWith('показать ещ') && t.includes('отзыв') && t.length < 40) {
+                                el.click();
+                                return true;
+                            }
+                        }
+                        return false;
+                    }"""
+                )
+                await page.wait_for_timeout(500)
+            except Exception:
+                pass
 
             html = await page.content()
             pyramid, reviews = parse_aromo_pyramid_and_reviews(html)
@@ -798,13 +1172,13 @@ async def sync_worker(worker_id: int, queue: asyncio.Queue, context, total_count
 
             print(
                 f"✅ [{idx}/{total_count}] {brand} — {title} -> "
-                f"Пирамида ({notes_summary}) | Новых отзывов: +{added_revs}"
+                f"Пирамида ({notes_summary}) | Отзывов найдено: {len(reviews)} (новых: +{added_revs})"
             )
         except Exception as e:
             print(f"⚠️ [{idx}/{total_count}] Пропуск {brand} — {title}: {e}")
 
         queue.task_done()
-        await asyncio.sleep(random.uniform(0.6, 1.3))
+        await asyncio.sleep(random.uniform(0.4, 0.9))
 
     try:
         if not page.is_closed():
@@ -815,7 +1189,7 @@ async def sync_worker(worker_id: int, queue: asyncio.Queue, context, total_count
 
 async def main():
     parser = argparse.ArgumentParser(
-        description="Массовая синхронизация 3-уровневых пирамид нот и отзывов для всех 10 000+ ароматов"
+        description="Массовая синхронизация 3-уровневых пирамид нот и отзывов для всех 10 500+ ароматов"
     )
     parser.add_argument("query", nargs="*", help="Необязательный фильтр по бренду или названию")
     parser.add_argument("--limit", type=int, default=700, help="Сколько духов обработать в этом шарде (по умолчанию 700)")
@@ -850,6 +1224,9 @@ async def main():
         print("ℹ️ Нет ароматов в этом диапазоне.")
         return
 
+    # Сортируем духи внутри шарда по бренду, чтобы каталог каждого бренда загружался всего 1 раз!
+    perfumes.sort(key=lambda item: (str(item.get("brand") or "").lower(), str(item.get("title") or "").lower()))
+
     print(
         f"🌿 Запуск синхронизации 3-уровневых пирамид и отзывов "
         f"(offset={args.offset}, пачка={len(perfumes)} шт., потоков={workers_cnt})..."
@@ -867,6 +1244,7 @@ async def main():
                 "--disable-dev-shm-usage",
                 "--no-sandbox",
                 "--disable-gpu",
+                "--js-flags=--max-old-space-size=512",
             ],
         )
         ctx_kwargs = {
