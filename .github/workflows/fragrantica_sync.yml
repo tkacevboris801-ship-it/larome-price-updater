@@ -2,27 +2,27 @@ name: Sillage Fragrantica Notes & Reviews Sync
 
 on:
   schedule:
-    # Запускается автоматически каждые 6 часов небольшими безопасными пачками по 25 ароматов (~5-7 минут на запуск)
-    - cron: '15 */6 * * *'
+    # Запускается автоматически каждый день в 09:00 утра по Москве (06:00 UTC) параллельно на 15 шардах
+    - cron: '0 6 * * *'
   workflow_dispatch:
     inputs:
-      limit:
-        description: 'Сколько ароматов синхронизировать за один запуск (рекомендуется 20-35)'
+      batch_size:
+        description: 'Ароматов на 1 шард (15 x 700 = 10500 духов за один запуск)'
         required: false
-        default: '25'
-      query:
-        description: 'Необязательный фильтр по бренду или названию (оставь пустым для авто-очереди)'
-        required: false
-        default: ''
+        default: '700'
 
 concurrency:
   group: sillage-fragrantica-sync
   cancel-in-progress: false
 
 jobs:
-  sync-fragrantica:
+  sync-fragrantica-shard:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
 
     steps:
       - name: Checkout repository
@@ -39,16 +39,13 @@ jobs:
           pip install playwright beautifulsoup4 supabase
           playwright install --with-deps chromium
 
-      - name: Run safe Fragrantica sync batch
+      - name: Run Fragrantica sync shard ${{ matrix.shard }}
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           RU_PROXY: ${{ secrets.RU_PROXY }}
         run: |
-          LIMIT_VAL="${{ github.event.inputs.limit || '25' }}"
-          QUERY_VAL="${{ github.event.inputs.query || '' }}"
-          if [ -n "$QUERY_VAL" ]; then
-            python sync_fragrantica.py "$QUERY_VAL" --limit "$LIMIT_VAL" --headless
-          else
-            python sync_fragrantica.py --limit "$LIMIT_VAL" --headless
-          fi
+          BATCH="${{ github.event.inputs.batch_size || '700' }}"
+          OFFSET=$(( ${{ matrix.shard }} * BATCH ))
+          echo "🌿 Запуск шарда #${{ matrix.shard }}: offset=$OFFSET, limit=$BATCH"
+          python sync_fragrantica.py --offset "$OFFSET" --limit "$BATCH" --workers 3 --headless
