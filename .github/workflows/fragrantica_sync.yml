@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       batch_size:
-        description: 'Ароматов на 1 шард (15 x 700 = 10500 духов за один запуск)'
+        description: 'Ароматов на 1 шард (15 x 900 = 13500 духов за один запуск)'
         required: false
-        default: '700'
+        default: '900'
 
 concurrency:
   group: sillage-fragrantica-sync
@@ -45,7 +45,7 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           RU_PROXY: ${{ secrets.RU_PROXY }}
         run: |
-          BATCH="${{ github.event.inputs.batch_size || '700' }}"
+          BATCH="${{ github.event.inputs.batch_size || '900' }}"
           OFFSET=$(( ${{ matrix.shard }} * BATCH ))
           echo "🌿 Запуск шарда #${{ matrix.shard }}: offset=$OFFSET, limit=$BATCH"
           python sync_fragrantica.py --offset "$OFFSET" --limit "$BATCH" --workers 3 --headless
