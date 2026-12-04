@@ -2,14 +2,14 @@ name: Sillage Fragrantica Notes & Reviews Sync
 
 on:
   schedule:
-    # Запускается автоматически каждый день в 09:00 утра по Москве (06:00 UTC) параллельно на 15 шардах
-    - cron: '0 6 * * *'
+    # Запускается автоматически каждый день в 03:30 UTC (06:30 утра по Москве, чтобы не делить очередь с update_prices) на 25 шардах
+    - cron: '30 3 * * *'
   workflow_dispatch:
     inputs:
       batch_size:
-        description: 'Ароматов на 1 шард (15 x 900 = 13500 духов за один запуск)'
+        description: 'Ароматов на 1 шард (25 x 550 = 13750 духов за один запуск)'
         required: false
-        default: '900'
+        default: '550'
 
 concurrency:
   group: sillage-fragrantica-sync
@@ -18,11 +18,11 @@ concurrency:
 jobs:
   sync-fragrantica-shard:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
 
     steps:
       - name: Checkout repository
@@ -45,7 +45,7 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           RU_PROXY: ${{ secrets.RU_PROXY }}
         run: |
-          BATCH="${{ github.event.inputs.batch_size || '900' }}"
+          BATCH="${{ github.event.inputs.batch_size || '550' }}"
           OFFSET=$(( ${{ matrix.shard }} * BATCH ))
           echo "🌿 Запуск шарда #${{ matrix.shard }}: offset=$OFFSET, limit=$BATCH"
-          python sync_fragrantica.py --offset "$OFFSET" --limit "$BATCH" --workers 3 --headless
+          python sync_fragrantica.py --offset "$OFFSET" --limit "$BATCH" --workers 4 --headless
