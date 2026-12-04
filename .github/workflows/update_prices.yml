@@ -20,10 +20,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  update-single-perfume:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.search_query != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies and Chromium
+        run: |
+          pip install --upgrade pip
+          pip install playwright beautifulsoup4 supabase
+          playwright install --with-deps chromium
+
+      - name: Run quick single perfume update
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          RU_PROXY: ${{ secrets.RU_PROXY }}
+        run: |
+          echo "🎯 Быстрое точечное обновление по запросу: ${{ github.event.inputs.search_query }}"
+          python update_prices.py "${{ github.event.inputs.search_query }}" --workers 2 --headless
+
   update-prices-shard:
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.search_query == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 210
-    if: ${{ github.event.inputs.search_query == '' || matrix.shard == 0 }}
     strategy:
       fail-fast: false
       matrix:
@@ -50,13 +78,7 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           RU_PROXY: ${{ secrets.RU_PROXY }}
         run: |
-          QUERY_VAL="${{ github.event.inputs.search_query || '' }}"
-          if [ -n "$QUERY_VAL" ]; then
-            echo "🎯 Быстрое точечное обновление по запросу: $QUERY_VAL"
-            python update_prices.py "$QUERY_VAL" --workers 2 --headless
-          else
-            BATCH="${{ github.event.inputs.batch_size || '450' }}"
-            OFFSET=$(( ${{ matrix.shard }} * BATCH ))
-            echo "🚀 Запуск шарда #${{ matrix.shard }}: offset=$OFFSET, batch=$BATCH"
-            python update_prices.py --offset "$OFFSET" --batch "$BATCH" --workers 4 --headless
-          fi
+          BATCH="${{ github.event.inputs.batch_size || '450' }}"
+          OFFSET=$(( ${{ matrix.shard }} * BATCH ))
+          echo "🚀 Запуск шарда #${{ matrix.shard }}: offset=$OFFSET, batch=$BATCH"
+          python update_prices.py --offset "$OFFSET" --batch "$BATCH" --workers 4 --headless
