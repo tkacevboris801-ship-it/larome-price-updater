@@ -6,6 +6,10 @@ on:
     - cron: '0 6 * * *'
   workflow_dispatch:
     inputs:
+      search_query:
+        description: 'Быстрый тест 1 аромата за 30 сек (например: Noir de Noir). Оставь пустым для обновления всей базы!'
+        required: false
+        default: ''
       batch_size:
         description: 'Ароматов на 1 шард (30 x 450 = 13500 духов)'
         required: false
@@ -19,6 +23,7 @@ jobs:
   update-prices-shard:
     runs-on: ubuntu-latest
     timeout-minutes: 210
+    if: ${{ github.event.inputs.search_query == '' || matrix.shard == 0 }}
     strategy:
       fail-fast: false
       matrix:
@@ -45,7 +50,13 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           RU_PROXY: ${{ secrets.RU_PROXY }}
         run: |
-          BATCH="${{ github.event.inputs.batch_size || '450' }}"
-          OFFSET=$(( ${{ matrix.shard }} * BATCH ))
-          echo "🚀 Запуск шарда #${{ matrix.shard }}: offset=$OFFSET, batch=$BATCH"
-          python update_prices.py --offset "$OFFSET" --batch "$BATCH" --workers 4 --headless
+          QUERY_VAL="${{ github.event.inputs.search_query || '' }}"
+          if [ -n "$QUERY_VAL" ]; then
+            echo "🎯 Быстрое точечное обновление по запросу: $QUERY_VAL"
+            python update_prices.py "$QUERY_VAL" --workers 2 --headless
+          else
+            BATCH="${{ github.event.inputs.batch_size || '450' }}"
+            OFFSET=$(( ${{ matrix.shard }} * BATCH ))
+            echo "🚀 Запуск шарда #${{ matrix.shard }}: offset=$OFFSET, batch=$BATCH"
+            python update_prices.py --offset "$OFFSET" --batch "$BATCH" --workers 4 --headless
+          fi
