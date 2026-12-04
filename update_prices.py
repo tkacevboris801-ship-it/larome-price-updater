@@ -114,7 +114,7 @@ SUPABASE_KEY = _clean_env_key(os.environ.get("SUPABASE_KEY"))
 options = ClientOptions(postgrest_client_timeout=45)
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY, options=options)
 
-CONCURRENT_WORKERS = 3
+CONCURRENT_WORKERS = 4
 
 STATUS_FOUND = "FOUND"
 STATUS_NOT_FOUND = "NOT_FOUND"
@@ -123,8 +123,8 @@ STATUS_BLOCKED = "BLOCKED"
 # Умная защита от потери времени на облачных серверах:
 # Если магазин выдал 6 подряд блокировок антибота (STATUS_BLOCKED), ставим его на паузу на 20 минут,
 # чтобы поток не тратил по 25 секунд впустую на каждом парфюме и успевал пройти всю базу за 1–1.5 часа!
-STORE_BLOCK_STREAK: dict[str, int] = {"randewoo": 0, "goldapple": 0, "rivegauche": 0, "letoile": 0}
-STORE_COOLDOWN_UNTIL: dict[str, float] = {"randewoo": 0.0, "goldapple": 0.0, "rivegauche": 0.0, "letoile": 0.0}
+STORE_BLOCK_STREAK: dict[str, int] = {"randewoo": 0, "goldapple": 0, "rivegauche": 0, "letoile": 0, "aromabutik": 0, "orental": 0, "allureparfum": 0}
+STORE_COOLDOWN_UNTIL: dict[str, float] = {"randewoo": 0.0, "goldapple": 0.0, "rivegauche": 0.0, "letoile": 0.0, "aromabutik": 0.0, "orental": 0.0, "allureparfum": 0.0}
 
 
 def is_store_on_cooldown(store_code: str) -> bool:
@@ -946,7 +946,7 @@ async def parse_randewoo(
 
         if not target_url:
             search_url = f"https://randewoo.ru/search?q={encoded_plus}"
-            await page.goto(search_url, timeout=28000, wait_until="domcontentloaded")
+            await page.goto(search_url, timeout=18000, wait_until="domcontentloaded")
             loaded = await wait_for_search_cards(
                 page,
                 ".products__item, .b-catalogItems__item, .digi-product, li[data-product-id], article",
@@ -991,7 +991,7 @@ async def parse_randewoo(
             if not target_url:
                 return STATUS_NOT_FOUND, [], None, []
 
-        await page.goto(target_url, timeout=28000, wait_until="domcontentloaded")
+        await page.goto(target_url, timeout=18000, wait_until="domcontentloaded")
         if not await wait_for_product_page(page, 10000):
             return STATUS_BLOCKED, [], None, []
 
@@ -1552,7 +1552,7 @@ async def parse_rivegauche_or_letu_v21(
                 candidate_urls.append((known_url, ""))
 
         if not candidate_urls:
-            await page.goto(store["search_url"], timeout=28000, wait_until="domcontentloaded")
+            await page.goto(store["search_url"], timeout=18000, wait_until="domcontentloaded")
             loaded = await wait_for_search_cards(page, store["card_sel"], 12000)
             if not loaded:
                 await page.wait_for_timeout(1500)
@@ -1593,7 +1593,7 @@ async def parse_rivegauche_or_letu_v21(
 
         for product_url, card_fallback_text in candidate_urls:
             if page.url != product_url:
-                await page.goto(product_url, timeout=28000, wait_until="domcontentloaded")
+                await page.goto(product_url, timeout=18000, wait_until="domcontentloaded")
                 if not await wait_for_product_page(page, 12000):
                     continue
 
@@ -1767,7 +1767,7 @@ def get_store_brand_slugs(brand: str) -> list[str]:
     for s in (s_hyph, s_no_amp, f"{s_hyph}-parfum"):
         if s and len(s) >= 2 and s not in out:
             out.append(s)
-    return out[:4]
+    return out[:2]
 
 
 async def get_or_load_store_brand_cards(page, store_key: str, base_domain: str, brand: str) -> list[dict]:
@@ -1787,7 +1787,7 @@ async def get_or_load_store_brand_cards(page, store_key: str, base_domain: str, 
         for slug in slugs:
             b_url = f"{base_domain}{brand_prefix}{slug}/"
             try:
-                resp = await page.goto(b_url, timeout=22000, wait_until="domcontentloaded")
+                resp = await page.goto(b_url, timeout=10000, wait_until="domcontentloaded")
                 if not resp or resp.status >= 400:
                     continue
                 await page.wait_for_timeout(900)
@@ -1980,7 +1980,7 @@ async def parse_aromabutik_or_orental(
 
             for s_url in search_urls_to_try:
                 try:
-                    await page.goto(s_url, timeout=24000, wait_until="domcontentloaded")
+                    await page.goto(s_url, timeout=15000, wait_until="domcontentloaded")
                     await page.wait_for_timeout(1300)
                 except Exception:
                     continue
@@ -2029,7 +2029,7 @@ async def parse_aromabutik_or_orental(
 
         for product_url, card_fallback_text in candidate_urls:
             if page.url.split("?")[0] != product_url.split("?")[0]:
-                await page.goto(product_url, timeout=25000, wait_until="domcontentloaded")
+                await page.goto(product_url, timeout=16000, wait_until="domcontentloaded")
                 await page.wait_for_timeout(1200)
 
             page_validation = await page.evaluate(
@@ -2175,12 +2175,12 @@ async def parse_goldapple_v28(
                 candidate_urls.append((known_url, ""))
 
         if not candidate_urls:
-            await page.goto(search_url, timeout=28000, wait_until="domcontentloaded")
+            await page.goto(search_url, timeout=18000, wait_until="domcontentloaded")
             loaded = await wait_for_search_cards(page, card_sel, 12000)
 
             if "/catalogsearch" not in page.url or not loaded:
                 await page.wait_for_timeout(1500)
-                await page.goto(search_url, timeout=28000, wait_until="domcontentloaded")
+                await page.goto(search_url, timeout=18000, wait_until="domcontentloaded")
                 loaded = await wait_for_search_cards(page, card_sel, 11000)
 
             if not loaded:
@@ -2220,7 +2220,7 @@ async def parse_goldapple_v28(
 
         for product_url, card_fallback_text in candidate_urls:
             if page.url != product_url:
-                await page.goto(product_url, timeout=28000, wait_until="domcontentloaded")
+                await page.goto(product_url, timeout=18000, wait_until="domcontentloaded")
                 if not await wait_for_product_page(page, 12000):
                     continue
 
@@ -2939,7 +2939,7 @@ def parse_playwright_proxy(raw_proxy: str | None) -> dict | None:
 
     cfg = {
         "server": f"http://{host_port}",
-        "bypass": "randewoo.ru,*.randewoo.ru,*.supabase.co",
+        "bypass": "randewoo.ru,*.randewoo.ru,aroma-butik.ru,*.aroma-butik.ru,orental.ru,*.orental.ru,allureparfum.ru,*.allureparfum.ru,*.supabase.co",
     }
     if username and password:
         cfg["username"] = username
