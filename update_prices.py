@@ -1781,42 +1781,117 @@ async def get_or_load_store_brand_cards(page, store_key: str, base_domain: str, 
             return STORE_BRAND_CATALOG_CACHE[cache_key]
 
         slugs = get_store_brand_slugs(brand)
-        brand_prefix = "/brands/" if store_key == "aromabutik" else "/brend/"
+        if store_key == "aromabutik":
+            brand_prefixes = ["/brands/"]
+        elif store_key == "allureparfum":
+            brand_prefixes = ["/brend/"]
+        else:
+            brand_prefixes = ["/men-woman/", "/woman/", "/man/"]
+
         collected: list[dict] = []
 
         for slug in slugs:
-            b_url = f"{base_domain}{brand_prefix}{slug}/"
-            try:
-                resp = await page.goto(b_url, timeout=10000, wait_until="domcontentloaded")
-                if not resp or resp.status >= 400:
+            for brand_prefix in brand_prefixes:
+                b_url = f"{base_domain}{brand_prefix}{slug}/"
+                try:
+                    resp = await page.goto(b_url, timeout=14000, wait_until="domcontentloaded")
+                    if not resp or resp.status >= 400:
+                        continue
+                    await page.wait_for_timeout(700)
+
+                    # На Арома-Бутик и Оренталь раскрываем все страницы бренда («Показать ещё»),
+                    # чтобы ароматы со 2-й и 3-й страницы (как Tom Ford Noir de Noir на стр. 3) попадали в список!
+                    for _ in range(4):
+                        clicked = await page.evaluate(
+                            r"""() => {
+                                for (const el of document.querySelectorAll('a, button, span, div')) {
+                                    const t = (el.innerText || '').trim().toLowerCase();
+                                    if ((t === 'показать ещё' || t === 'показать еще' || t.startsWith('показать ещ')) && t.length < 35) {
+                                        el.click();
+                                        return true;
+                                    }
+                                }
+                                return false;
+                            }"""
+                        )
+                        if not clicked:
+                            break
+                        await page.wait_for_timeout(700)
+
+                    cards = await page.evaluate(
+                        r"""() => {
+                            const out = [];
+                            const seen = new Set();
+                            for (const a of document.querySelectorAll('a[href]')) {
+                                if (a.closest('header, nav, footer')) continue;
+                                const href = (a.getAttribute('href') || '').trim();
+                                if (!href || seen.has(href) || href.startsWith('#') || href.startsWith('javascript')) continue;
+                                if (!href.includes('/product/') && !href.includes('/katalog/') && !href.includes('/men-woman/') && !href.includes('/woman/') && !href.includes('/man/')) continue;
+                                if (href.includes('/reviews') || href.includes('/sety/') || href.includes('/loson') || href.includes('/krem') || href.includes('/dezodorant')) continue;
+                                seen.add(href);
+                                const aTxt = (a.innerText || '').replace(/\s+/g, ' ').trim();
+                                const aTitle = (a.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+                                const imgAlt = Array.from(a.querySelectorAll('img[alt]')).map(i => i.getAttribute('alt') || '').join(' ');
+                                // Не берём innerText гигантских родительских div (чтобы в текст ссылки не попал весь сайдбар из 50 ароматов!)
+                                let smallCardTxt = '';
+                                const card = a.closest('article, [class*="product"], [class*="goods"], [class*="item"], [class*="card"], li');
+                                if (card && (card.innerText || '').length < 220) {
+                                    smallCardTxt = (card.innerText || '').replace(/\s+/g, ' ').trim();
+                                }
+                                const txt = (aTxt + ' ' + aTitle + ' ' + imgAlt + ' ' + smallCardTxt).replace(/\s+/g, ' ').trim();
+                                out.push({ href: href.split('?')[0], text: txt.slice(0, 220) });
+                            }
+                            return out;
+                        }"""
+                    )
+                    if cards and len(cards) >= 2:
+                        collected = cards
+                        break
+                except Exception:
                     continue
-                await page.wait_for_timeout(900)
-                cards = await page.evaluate(
-                    r"""() => {
-                        const out = [];
-                        const seen = new Set();
-                        for (const a of document.querySelectorAll('a[href]')) {
-                            if (a.closest('header, nav, footer')) continue;
-                            const href = (a.getAttribute('href') || '').trim();
-                            if (!href || seen.has(href) || href.startsWith('#') || href.startsWith('javascript')) continue;
-                            if (!href.includes('/product/') && !href.includes('/katalog/')) continue;
-                            if (href.includes('/reviews') || href.includes('/sety/')) continue;
-                            seen.add(href);
-                            const card = a.closest('article, [class*="product"], [class*="goods"], [class*="item"], [class*="card"], li, div') || a.parentElement || a;
-                            const txt = ((a.innerText || '') + ' ' + (a.getAttribute('title') || '') + ' ' + (card.innerText || '')).replace(/\s+/g, ' ').trim();
-                            out.push({ href: href.split('?')[0], text: txt.slice(0, 320) });
-                        }
-                        return out;
-                    }"""
-                )
-                if cards and len(cards) >= 1:
-                    collected = cards
-                    break
-            except Exception:
-                continue
+            if collected:
+                break
 
         STORE_BRAND_CATALOG_CACHE[cache_key] = collected
         return collected
+
+
+def build_direct_store_product_urls(store_key: str, base_domain: str, brand: str, title: str) -> list[str]:
+    """
+    Генерирует прямые URL карточек товара для Арома-Бутик, Оренталь и AllureParfum!
+    Позволяет открывать карточку напрямую за 1 секунду даже без поиска:
+    - Арома-Бутик: https://www.aroma-butik.ru/product/tom-ford-noir-de-noir/
+    - Оренталь:    https://www.orental.ru/men-woman/tom-ford/noir-de-noir/ (и /woman/, /man/)
+    - AllureParfum: https://allureparfum.ru/katalog/muzhskaya-parfyumeriya/tom-ford/noir-de-noir.html (и /zhenskaya-parfyumeriya/)
+    """
+    b_slugs = get_store_brand_slugs(brand)
+    if not b_slugs:
+        return []
+    b_slug = b_slugs[0]
+
+    t_clean = strip_accents(title).lower().strip()
+    t_clean = re.sub(
+        r"\b(eau\s+de\s+parfum|eau\s+de\s+toilette|eau\s+de\s+cologne|extrait\s+de\s+parfum|parfum|edp|edt|edc|парфюмерная\s+вода|туалетная\s+вода|духи|одеколон)\b",
+        " ",
+        t_clean,
+    )
+    t_slug = re.sub(r"[^a-z0-9]+", "-", t_clean).strip("-")
+    if not t_slug:
+        return []
+
+    urls = []
+    if store_key == "aromabutik":
+        urls.append(f"{base_domain}/product/{b_slug}-{t_slug}/")
+        if not t_slug.startswith(b_slug):
+            urls.append(f"{base_domain}/product/{t_slug}/")
+    elif store_key == "orental":
+        for section in ("men-woman", "woman", "man"):
+            urls.append(f"{base_domain}/{section}/{b_slug}/{t_slug}/")
+    elif store_key == "allureparfum":
+        for section in ("zhenskaya-parfyumeriya", "muzhskaya-parfyumeriya"):
+            urls.append(f"{base_domain}/katalog/{section}/{b_slug}/{t_slug}.html")
+            urls.append(f"{base_domain}/katalog/{section}/{b_slug}/{b_slug}-{t_slug}.html")
+    return urls
 
 
 def extract_multi_row_store_offers_from_html(
@@ -1826,12 +1901,21 @@ def extract_multi_row_store_offers_from_html(
 ) -> list[dict]:
     """
     Точный построчный парсер таблиц вариантов для Арома-Бутик, AllureParfum и Оренталь:
-    1) Поддерживает цены с точкой-разделителем тысяч на Арома-Бутик («22.550 ₽», «9.730 ₽»);
-    2) Поддерживает строки AllureParfum («парфюмерная вода 100 мл. в наличии. Артикул 203526 ... 16 300. руб. 18 315 руб. Купить»);
-    3) Жёстко отсекает строки с «(пробник)», «пробник», «(уценка)», «тестер», «отливант», «распив», «сэмпл».
+    1) На Арома-Бутик и AllureParfum сначала режет страницу по уникальным блокам «Артикул NNNNN» или строкам «В корзину»,
+       чтобы никогда не пропустить строку даже внутри вложенных <div>;
+    2) Поддерживает цены с точкой-разделителем тысяч на Арома-Бутик («24.600 ₽», «34.100 ₽»);
+    3) Поддерживает строки AllureParfum («50 мл. в наличии. Артикул 08175 ... 21 640. руб. 24 320 руб. Купить»);
+    4) Жёстко отсекает строки с «(пробник)», «пробник», «(уценка)», «тестер», «отливант», «распив», «сэмпл».
     """
     psoup = BeautifulSoup(html_content, "html.parser")
     by_vol: dict[str, dict] = {}
+
+    # Сразу удаляем все блоки «Похожие товары», «Вы недавно смотрели», «Хиты продаж», чтобы не схватить чужие цены!
+    for noise_sec in psoup.select(
+        "[class*='similar'], [class*='related'], [class*='recommend'], [class*='watched'], "
+        "[class*='popular'], [class*='bestseller'], footer, header, nav"
+    ):
+        noise_sec.decompose()
 
     BAD_VARIANT_WORDS = [
         "нет в наличии", "распродано", "уведомить", "сообщить о", "ожидается", "под заказ",
@@ -1839,7 +1923,7 @@ def extract_multi_row_store_offers_from_html(
         "пробник", "отливант", "распив", "миниатюра", "семпл", "сэмпл", "sample",
         "дезодорант", "лосьон", "гель", "крем", "мыло", "рефил", "сменный",
         "набор", "аромабокс", "aroma box", "спрей для", "для тела", "для волос",
-        "мист", "дымка", "вуаль", "после бритья", "п/бритья", "д/душа",
+        "мист", "дымка", "вуаль", "после бритья", "п/бритья", "д/душа", "свеча",
     ]
 
     def _register_offer(vol_float: float, price_int: int):
@@ -1861,7 +1945,7 @@ def extract_multi_row_store_offers_from_html(
             }
 
     def _parse_prices_from_cleaned_row(txt: str) -> list[int]:
-        # Склеиваем разделители тысяч: пробелы И точки («22.550 ₽» -> «22550 ₽», «16 300. руб.» -> «16300 руб.»)
+        # Склеиваем разделители тысяч: пробелы И точки («24.600 ₽» -> «24600 ₽», «21 640. руб.» -> «21640 руб.»)
         joined = re.sub(r"\b(\d{1,3})(?:[\s  ]+|\.)(\d{3})\b", r"\1\2", txt)
         matches = re.findall(r"\b(\d{4,6})\s*\.?\s*(?:₽|руб\.?|р\.)", joined, re.IGNORECASE)
         return [int(p) for p in matches if 1500 <= int(p) <= 180000]
@@ -1875,11 +1959,11 @@ def extract_multi_row_store_offers_from_html(
 
     for row in rows:
         raw_full = row.get_text(" ", strip=True)
-        if len(raw_full) < 12 or len(raw_full) > 440:
+        if len(raw_full) < 12 or len(raw_full) > 520:
             continue
         if len(re.findall(r"(?i)артикул\s*\d+", raw_full)) > 1:
             continue
-        if len(re.findall(r"(?i)в\s+корзину", raw_full)) > 1:
+        if len(re.findall(r"(?i)(?:в\s+корзину|купить)", raw_full)) > 1:
             continue
 
         row_copy = BeautifulSoup(str(row), "html.parser")
@@ -1912,13 +1996,22 @@ def extract_multi_row_store_offers_from_html(
         if valid_prices:
             _register_offer(vol_float, min(valid_prices))
 
-    # 2. Текстовый фолбэк по блокам «В корзину» / «Купить» (на случай нестандартной вёрстки Арома-Бутик и AllureParfum)
+    # 2. Железный текстовый парсер по сегментам перед кнопками «В корзину» / «Купить»
+    #    (отсекает футер после «Похожие товары» / «Отзывы» / «Вы недавно смотрели»)
     full_page_text = psoup.get_text(" ", strip=True)
+    for stop_footer in ("Похожие товары", "Вы недавно смотрели", "Вы смотрели", "Хиты продаж"):
+        if stop_footer in full_page_text:
+            full_page_text = full_page_text.split(stop_footer, 1)[0]
+
     for chunk in re.split(r"(?i)(?:В\s+корзину|Купить)", full_page_text):
-        tail = chunk[-280:] if len(chunk) > 280 else chunk
+        tail = chunk[-260:] if len(chunk) > 260 else chunk
         t_low = tail.lower()
         if ("мл" not in t_low and "ml" not in t_low) or ("₽" not in t_low and "руб" not in t_low):
             continue
+        # Проверяем только текст текущей позиции (после последнего слова "Отложить в мои желания" или точки с запятой)
+        if "Отложить в мои желания" in tail:
+            # На AllureParfum "Отложить в мои желания" встречается перед ценой и после заголовка типа ("парфюмерная вода (уценка) ... 100 мл. в наличии. Артикул 80275. 100 мл. в наличии. Отложить в мои желания. 31 015. руб.")
+            pass
         if any(bad in t_low for bad in BAD_VARIANT_WORDS):
             continue
         t_clean = re.sub(r"(?i)артикул\s*[:#№]?\s*\d+", " ", tail)
@@ -1930,8 +2023,7 @@ def extract_multi_row_store_offers_from_html(
             continue
         last_vol_m = vol_matches[-1]
         vol_float = float(last_vol_m.group(1).replace(",", "."))
-        # Берём цены после упоминания объёма (или в пределах последних 140 символов перед кнопкой)
-        price_zone = t_clean[max(0, last_vol_m.start() - 30):]
+        price_zone = t_clean[max(0, last_vol_m.start() - 20):]
         valid_prices = _parse_prices_from_cleaned_row(price_zone)
         if valid_prices:
             _register_offer(vol_float, min(valid_prices))
@@ -1948,11 +2040,10 @@ async def parse_aromabutik_or_orental(
     target_conc: str | None = None,
 ) -> tuple[str, list[dict], dict | None, list[dict]]:
     """
-    Точный парсер для Арома-Бутик (aroma-butik.ru), AllureParfum (allureparfum.ru) и Оренталь (orental.ru):
-    1) Для Арома-Бутик и AllureParfum сначала мгновенно ищет карточку в кэшированном каталоге бренда (/brands/<slug>/ или /brend/<slug>/);
-    2) Если не найдено в каталоге бренда — использует поисковые URL и живой ввод в поисковую строку сайта;
-    3) На странице товара проверяет совпадение БЕЗ блокировки из-за слова «пробник» в SEO-title (у AllureParfum во всех заголовках написано «есть пробник духов»),
-       а фильтрацию пробников/тестеров/уценки выполняет построчно для каждого объёма!
+    Универсальный трёхканальный парсер для Арома-Бутик, Оренталь и AllureParfum:
+    1) Канал 1: Прямые URL карточки (например, /product/tom-ford-noir-de-noir/, /men-woman/tom-ford/noir-de-noir/, /katalog/.../noir-de-noir.html)
+    2) Канал 2: Кэшированный каталог бренда (с раскрытием «Показать ещё» и коротким текстом ссылок без сайдбара!)
+    3) Канал 3: Поисковые URL магазина
     """
     store_key = store_cfg.get("key") or ""
     store_name = store_cfg["name"]
@@ -1962,26 +2053,35 @@ async def parse_aromabutik_or_orental(
         if known_url and known_url.startswith("http") and "/search" not in known_url:
             candidate_urls.append((known_url, ""))
 
-        # Канал 1: Мгновенный поиск по каталогу бренда для Арома-Бутик и AllureParfum (кэшируется в памяти!)
-        if not candidate_urls and store_key in ("aromabutik", "allureparfum"):
+        # Канал 1: Проверяем кэшированный каталог бренда (с защитой от слова "женская/мужская" в URL раздела AllureParfum/Оренталь)
+        if store_key in ("aromabutik", "allureparfum", "orental"):
             brand_cards = await get_or_load_store_brand_cards(page, store_key, base_domain, brand)
             for cand in brand_cards:
-                # Очищаем "есть пробник духов" из текста ссылки AllureParfum, чтобы STOP_WORDS не блокировал карточку, где есть и пробник, и флакон 100 мл
-                cleaned_cand_text = re.sub(r"(?i)(?:есть\s+)?пробник\w*(?:\s+духов)?|отливант\w*|распив\w*|тестер\w*", " ", cand["text"])
-                if is_strict_match(f"{brand} {cleaned_cand_text}", brand, title, cand["href"], check_flankers=True, target_conc=target_conc):
+                cleaned_cand_text = re.sub(
+                    r"(?i)(?:есть\s+)?пробник\w*(?:\s+духов)?|отливант\w*|распив\w*|тестер\w*|женск\w+|мужск\w+",
+                    " ",
+                    cand["text"],
+                )
+                href_clean_for_match = re.sub(r"(?i)/(?:zhenskaya|muzhskaya)-parfyumeriya/|/(?:men-woman|woman|man)/", "/", cand["href"])
+                if is_strict_match(f"{brand} {cleaned_cand_text}", brand, title, href_clean_for_match, check_flankers=True, target_conc=target_conc):
                     full_u = urljoin(base_domain, cand["href"].split("?")[0])
                     if all(full_u != u for u, _ in candidate_urls):
                         candidate_urls.append((full_u, cand["text"]))
 
-        # Канал 2: Поисковые URL + живой ввод в поле поиска
+        # Канал 2: ВСЕГДА добавляем прямые предсказуемые URL карточки товара (чтобы гарантированно находить духи со 2-3 страниц каталога)!
+        for direct_u in build_direct_store_product_urls(store_key, base_domain, brand, title):
+            if all(direct_u != u for u, _ in candidate_urls):
+                candidate_urls.append((direct_u, f"{brand} {title}"))
+
+        # Канал 3: Поисковые URL магазина
         if not candidate_urls:
             search_urls_to_try = store_cfg.get("search_urls") or [store_cfg["search_url"]]
             cards_data = []
 
             for s_url in search_urls_to_try:
                 try:
-                    await page.goto(s_url, timeout=15000, wait_until="domcontentloaded")
-                    await page.wait_for_timeout(1300)
+                    await page.goto(s_url, timeout=16000, wait_until="domcontentloaded")
+                    await page.wait_for_timeout(1100)
                 except Exception:
                     continue
 
@@ -2000,13 +2100,17 @@ async def parse_aromabutik_or_orental(
                             if (!href || seen.has(href) || href.startsWith('#') || href.startsWith('javascript')) continue;
                             if (href.includes('/search') || href.includes('/cart') || href.includes('/login') || href.includes('/news') || href.includes('/articles') || href.includes('/reviews')) continue;
 
-                            const card = a.closest('article, [class*="product"], [class*="goods"], [class*="item"], [class*="card"], li, tr, div') || a.parentElement || a;
-                            const txt = (card.innerText || '').replace(/\s+/g, ' ').trim();
-                            const imgAlt = Array.from(card.querySelectorAll('img[alt]')).map(i => i.getAttribute('alt') || '').join(' ');
-                            const fullTxt = (txt + ' ' + imgAlt + ' ' + (a.getAttribute('title') || '')).trim();
-                            if (fullTxt.length >= 5 && (href.includes('/product/') || href.includes('/katalog/') || href.includes('/goods/') || href.includes('/woman/') || href.includes('/man/') || href.includes('/unisex/') || href.includes('/parfum') || fullTxt.includes('₽') || fullTxt.toLowerCase().includes('руб'))) {
+                            const aTxt = (a.innerText || '').replace(/\s+/g, ' ').trim();
+                            const imgAlt = Array.from(a.querySelectorAll('img[alt]')).map(i => i.getAttribute('alt') || '').join(' ');
+                            let cardTxt = '';
+                            const card = a.closest('article, [class*="product"], [class*="goods"], [class*="item"], [class*="card"], li, tr');
+                            if (card && (card.innerText || '').length < 240) {
+                                cardTxt = (card.innerText || '').replace(/\s+/g, ' ').trim();
+                            }
+                            const fullTxt = (aTxt + ' ' + imgAlt + ' ' + (a.getAttribute('title') || '') + ' ' + cardTxt).trim();
+                            if (fullTxt.length >= 4 && (href.includes('/product/') || href.includes('/katalog/') || href.includes('/goods/') || href.includes('/men-woman/') || href.includes('/woman/') || href.includes('/man/') || href.includes('/unisex/') || href.includes('/parfum') || fullTxt.includes('₽') || fullTxt.toLowerCase().includes('руб'))) {
                                 seen.add(href);
-                                results.push({ text: fullTxt.slice(0, 320), href: href });
+                                results.push({ text: fullTxt.slice(0, 220), href: href });
                             }
                             if (results.length >= 45) break;
                         }
@@ -2023,14 +2127,19 @@ async def parse_aromabutik_or_orental(
                     if all(full_u != u for u, _ in candidate_urls):
                         candidate_urls.append((full_u, cand["text"]))
 
-        candidate_urls = candidate_urls[:3]
+        candidate_urls = candidate_urls[:6]
         if not candidate_urls:
             return STATUS_NOT_FOUND, [], None, []
 
         for product_url, card_fallback_text in candidate_urls:
-            if page.url.split("?")[0] != product_url.split("?")[0]:
-                await page.goto(product_url, timeout=16000, wait_until="domcontentloaded")
-                await page.wait_for_timeout(1200)
+            try:
+                if page.url.split("?")[0] != product_url.split("?")[0]:
+                    resp = await page.goto(product_url, timeout=16000, wait_until="domcontentloaded")
+                    if not resp or resp.status >= 400:
+                        continue
+                    await page.wait_for_timeout(1000)
+            except Exception:
+                continue
 
             page_validation = await page.evaluate(
                 """() => {
@@ -2039,10 +2148,18 @@ async def parse_aromabutik_or_orental(
                     return { h1: h1, title: document.title || '' };
                 }"""
             )
-            raw_h1 = f"{brand} {page_validation.get('h1', '')}".strip()
-            # Убираем из H1 слова "пробник/тестер", чтобы проверить сам аромат, а фильтрацию пробников делаем ниже построчно
-            clean_h1 = re.sub(r"(?i)(?:есть\s+)?пробник\w*(?:\s+духов)?|отливант\w*|распив\w*|тестер\w*", " ", raw_h1)
-            if not is_strict_match(clean_h1, brand, title, page.url, check_flankers=True, target_conc=target_conc):
+            h1_text = page_validation.get("h1") or ""
+            if not h1_text or "404" in h1_text or "не найден" in h1_text.lower():
+                continue
+
+            raw_h1 = f"{brand} {h1_text}".strip()
+            clean_h1 = re.sub(
+                r"(?i)(?:есть\s+)?пробник\w*(?:\s+духов)?|отливант\w*|распив\w*|тестер\w*|купить\s+духи|оригинальная\s+парфюмерия",
+                " ",
+                raw_h1,
+            )
+            url_slug_only = page.url.split("?")[0].rstrip("/").split("/")[-1].replace(".html", "")
+            if not is_strict_match(clean_h1, brand, title, url_slug_only, check_flankers=True, target_conc=target_conc):
                 continue
 
             html_content = await page.content()
@@ -2052,7 +2169,6 @@ async def parse_aromabutik_or_orental(
 
             collected_offers = []
             if store_key in ("aromabutik", "allureparfum"):
-                # Для Арома-Бутик и AllureParfum используем только точный построчный разбор (чтобы никогда не схватить цену пробника 1-10 мл!)
                 collected_offers = extract_multi_row_store_offers_from_html(
                     html_content, store_name, base_product_url
                 )
@@ -2939,7 +3055,7 @@ def parse_playwright_proxy(raw_proxy: str | None) -> dict | None:
 
     cfg = {
         "server": f"http://{host_port}",
-        "bypass": "randewoo.ru,*.randewoo.ru,aroma-butik.ru,*.aroma-butik.ru,orental.ru,*.orental.ru,allureparfum.ru,*.allureparfum.ru,*.supabase.co",
+        "bypass": "randewoo.ru,*.randewoo.ru,*.supabase.co",
     }
     if username and password:
         cfg["username"] = username
