@@ -2558,17 +2558,27 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
         sp_text = sp_soup.get_text(" ", strip=True)
         found_map: dict[str, dict] = {}
 
-        # Паттерн 1: любая строка таблицы Арома-Бутик из сниппета ("50 мл, 24.600 ₽", "50 мл, парфюмерная вода, 50 мл, 24.600 ₽", "100 мл ... 34.100 ₽")
-        for m_row in re.finditer(
-            r"(?i)\b(\d{1,3}(?:[.,]\d)?)\s*мл\b([^;\n₽]{0,75}?)\b(\d{1,3}[.\s\xa0\u202f]\d{3}|\d{4,6})\s*(?:₽|руб\.?|р\.)",
+        # 1. Вырезаем из текста все карусели «Похожие товары» / «Другие товары бренда» на Арома-Бутик,
+        #    которые всегда маркируются словами «Выбрать (N)» и «Смотреть все товары» (именно там была чужая цена 47.830 ₽)!
+        sp_clean = re.sub(
+            r"(?i)(?:Похожие\s+товары|Другие\s+товары\s+бренда|Вы\s+недавно\s+смотрели|Выбрать\s*\(\d+\)).*?(?=Код\s+товара|В\s+корзину|$)",
+            " ",
             sp_text,
+        )
+
+        # 2. Строки ОСНОВНОГО товара на Арома-Бутик всегда имеют формат:
+        #    "<объём> мл, <цена> ₽. +<бонусы> бонусов. В корзину"
+        #    (а у карточек из «Похожих товаров» НИКОГДА нет "+N бонусов" и "В корзину", у них написано "Смотреть все товары"!)
+        for m_row in re.finditer(
+            r"(?i)\b(\d{1,3}(?:[.,]\d)?)\s*мл\b([^;\n₽]{0,65}?)\b(\d{1,3}[.\s\xa0\u202f]\d{3}|\d{4,6})\s*(?:₽|руб\.?|р\.)\s*\.?\s*(?:\+\s*\d+\s*бонус|В\s+корзину)",
+            sp_clean,
         ):
             v_fl = float(m_row.group(1).replace(",", "."))
-            prefix_ctx = sp_text[max(0, m_row.start() - 28) : m_row.start()].lower()
+            prefix_ctx = sp_clean[max(0, m_row.start() - 32) : m_row.start()].lower()
             middle = m_row.group(2).lower()
             if v_fl < 15.0:
                 continue
-            if any(bw in middle or bw in prefix_ctx for bw in ("тестер", "tester", "пробник", "уценка", "отливант", "сэмпл", "спрей")):
+            if any(bw in middle or bw in prefix_ctx for bw in ("тестер", "tester", "пробник", "уценка", "отливант", "сэмпл", "спрей", "выбрать")):
                 continue
             p_clean = int(re.sub(r"\D", "", m_row.group(3)))
             if 1500 <= p_clean <= 180000 and (v_fl < 30.0 or (p_clean / v_fl) >= 22.0):
@@ -2581,10 +2591,10 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
                         "store_url": target_u,
                     }
 
-        # Паттерн 2: из заголовка/мета-описания Арома-Бутик ("цены от 3570 р. за 100 мл", если минимальный объём >= 30 мл)
+        # 3. Из заголовка/мета-описания Арома-Бутик ("цены от 3570 р. за 100 мл", если минимальный объём >= 30 мл)
         for m_meta in re.finditer(
             r"(?i)цены\s+от\s+(\d{1,3}[.\s]?\d{3}|\d{4,6})\s*(?:р\.|руб\.?|₽)\s+за\s+(\d{2,3})\s*мл",
-            sp_text,
+            sp_clean,
         ):
             p_clean = int(re.sub(r"\D", "", m_meta.group(1)))
             v_fl = float(m_meta.group(2))
@@ -2602,10 +2612,9 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
 
     clean_b_t = f"{brand} {title}".strip()
     volume_queries = [
-        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "50 мл"'),
-        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "100 мл"'),
-        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "В корзину"'),
-        quote_plus(f'site:aroma-butik.ru/product/ "{clean_b_t}" "мл"'),
+        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "50 мл" "В корзину"'),
+        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "100 мл" "В корзину"'),
+        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "бонус"'),
     ]
 
     from urllib.parse import unquote as _unq
@@ -3737,7 +3746,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v51.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v52.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
