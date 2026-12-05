@@ -2485,6 +2485,47 @@ def extract_multi_row_store_offers_from_html(
     return list(by_vol.values())
 
 
+def fetch_aromabutik_via_mirror_gateways(product_url: str, store_name: str, brand: str, title: str) -> tuple[list[dict], dict | None]:
+    """
+    Если сервер Арома-Бутик вернул "403 Error Forbidden" на IP GitHub Actions / прокси,
+    запрашивает карточку товара через 3 независимых читающих шлюза (codetabs / allorigins / jina)
+    и извлекает точные цены полноразмерных флаконов (без пробников, тестеров и уценки).
+    """
+    import urllib.request
+    gateways = [
+        f"https://api.codetabs.com/v1/proxy/?quest={product_url}",
+        f"https://api.allorigins.win/raw?url={quote(product_url, safe='')}",
+        f"https://r.jina.ai/{product_url}",
+    ]
+    for gw_url in gateways:
+        try:
+            req = urllib.request.Request(
+                gw_url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    "Accept": "text/html,application/xhtml+xml,text/plain,*/*",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=14) as resp:
+                raw_text = resp.read().decode("utf-8", errors="ignore")
+            if not raw_text or len(raw_text) < 200:
+                continue
+            low_t = raw_text.lower()
+            if "403 error forbidden" in low_t or "доступ к сайту" in low_t or "страница не найдена" in low_t:
+                continue
+            # Проверяем, что название аромата присутствует в загруженном тексте
+            url_slug = product_url.split("?")[0].rstrip("/").split("/")[-1]
+            if not is_strict_match(f"{brand} {raw_text[:800]}", brand, title, url_slug, check_flankers=True, target_conc=None):
+                continue
+            offers = extract_multi_row_store_offers_from_html(raw_text, store_name, product_url.split("?")[0])
+            if offers:
+                pyr = extract_pyramid_from_html(raw_text)
+                return offers, pyr
+        except Exception:
+            continue
+    return [], None
+
+
 async def parse_aromabutik_or_orental(
     page,
     store_cfg: dict,
@@ -2552,6 +2593,11 @@ async def parse_aromabutik_or_orental(
                 saw_antibot_challenge = True
                 continue
             if any(w in low_comb for w in ("проверка вашего", "ddos-guard", "checking your browser", "403 error forbidden", "доступ к сайту", "access denied", "forbidden")):
+                if store_key == "aromabutik":
+                    gw_offers, gw_pyr = fetch_aromabutik_via_mirror_gateways(product_url, store_name, brand, title)
+                    if gw_offers:
+                        print(f"    🔓 [{store_name}] 403 обойдён через зеркальный шлюз для {product_url}: найдено {len(gw_offers)} объёмов!")
+                        return STATUS_FOUND, gw_offers, gw_pyr, []
                 print(f"    🛡️ [{store_name}] Антибот/403 на {product_url} (preview='{body_snip[:90]}')")
                 saw_antibot_challenge = True
                 continue
@@ -2563,6 +2609,7 @@ async def parse_aromabutik_or_orental(
             pyramid = extract_pyramid_from_html(html_content)
             reviews = []
             base_product_url = page.url.split("?")[0]
+            collected_offers: list[dict] = []
 
             if store_key == "orental":
                 # Используем проверенный интерактивный кликер объёмов (который нашёл 50 мл=25035₽ и 100 мл=33431₽),
@@ -3516,7 +3563,7 @@ def parse_playwright_proxy(raw_proxy: str | None) -> dict | None:
 
     cfg = {
         "server": f"http://{host_port}",
-        "bypass": "randewoo.ru,*.randewoo.ru,orental.ru,*.orental.ru,aroma-butik.ru,*.aroma-butik.ru,*.supabase.co",
+        "bypass": "randewoo.ru,*.randewoo.ru,orental.ru,*.orental.ru,aroma-butik.ru,*.aroma-butik.ru,r.jina.ai,api.codetabs.com,api.allorigins.win,*.supabase.co",
     }
     if username and password:
         cfg["username"] = username
@@ -3573,7 +3620,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v46.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v47.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
