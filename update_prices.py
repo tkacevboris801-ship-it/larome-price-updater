@@ -1894,18 +1894,18 @@ async def get_or_load_store_brand_cards(page, store_key: str, base_domain: str, 
         return collected
 
 
-def _is_new_store_page_match(brand: str, title: str, h1_text: str, page_url: str, target_conc: str | None = None) -> bool:
-    if not h1_text or "404" in h1_text or "не найден" in h1_text.lower():
+def _is_new_store_page_match(brand: str, title: str, h1_text: str, page_title: str, page_url: str, target_conc: str | None = None) -> bool:
+    combined_header = f"{h1_text or ''} {page_title or ''}".strip()
+    if not combined_header or "404" in (h1_text or "") or "страница не найдена" in combined_header.lower():
         return False
-    raw_h1 = f"{brand} {h1_text}".strip()
+    latin_header = (page_title or "").split(" - ")[0].split(" — ")[0].strip()
+    raw_h1 = f"{brand} {h1_text or ''} {latin_header}".strip()
     clean_h1 = re.sub(
-        r"(?i)(?:есть\s+)?пробник\w*(?:\s+духов)?|отливант\w*|распив\w*|тестер\w*|купить\s+духи|оригинальная\s+парфюмерия|женск\w+|мужск\w+|туалетная\s+вода|парфюмерная\s+вода|духи|одеколон",
+        r"(?i)(?:есть\s+)?пробник\w*(?:\s+духов)?|отливант\w*|распив\w*|тестер\w*|купить\s+духи|оригинальная\s+парфюмерия|женск\w+|мужск\w+|туалетная\s+вода|парфюмерная\s+вода|духи|одеколон|аллюрпарфюм|арома-бутик|aroma-butik",
         " ",
         raw_h1,
     )
     url_slug_only = page_url.split("?")[0].rstrip("/").split("/")[-1].replace(".html", "")
-    # Для Арома-Бутик, Оренталь и AllureParfum проверяем бренд, название и фланкеры, но НЕ отбрасываем всю карточку из-за target_conc в H1,
-    # потому что на этих 3 сайтах внутри одной карточки лежат все концентрации и объёмы сразу!
     return is_strict_match(clean_h1, brand, title, url_slug_only, check_flankers=True, target_conc=None)
 
 
@@ -2308,22 +2308,31 @@ async def parse_aromabutik_or_orental(
         for product_url, _ in candidate_urls[:6]:
             try:
                 if page.url.split("?")[0] != product_url.split("?")[0]:
-                    resp = await page.goto(product_url, timeout=16000, wait_until="domcontentloaded")
-                    if not resp or resp.status >= 400:
+                    resp = await page.goto(product_url, timeout=18000, wait_until="domcontentloaded")
+                    if resp and resp.status in (404, 410):
                         continue
-                    await page.wait_for_timeout(1000)
+                    await page.wait_for_timeout(1200)
             except Exception:
                 continue
 
+            if store_key in ("aromabutik", "allureparfum"):
+                try:
+                    await page.evaluate("window.scrollTo(0, 400)")
+                    await page.wait_for_timeout(600)
+                except Exception:
+                    pass
+
             page_validation = await page.evaluate(
                 """() => {
-                    const h1El = document.querySelector('h1');
-                    const h1 = h1El ? h1El.innerText.trim() : '';
-                    return { h1: h1, title: document.title || '' };
+                    const h1s = Array.from(document.querySelectorAll('h1, [class*="product-title"], [class*="goods-title"]'))
+                        .map(el => (el.innerText || '').trim())
+                        .filter(t => t.length > 1);
+                    return { h1: h1s.join(' '), title: document.title || '', bodyLen: (document.body ? document.body.innerText.length : 0) };
                 }"""
             )
             h1_text = page_validation.get("h1") or ""
-            if not _is_new_store_page_match(brand, title, h1_text, page.url, target_conc=target_conc):
+            doc_title = page_validation.get("title") or ""
+            if not _is_new_store_page_match(brand, title, h1_text, doc_title, page.url, target_conc=target_conc):
                 continue
 
             html_content = await page.content()
@@ -2339,6 +2348,12 @@ async def parse_aromabutik_or_orental(
                 collected_offers = extract_multi_row_store_offers_from_html(
                     html_content, store_name, base_product_url
                 )
+                if not collected_offers:
+                    await page.wait_for_timeout(1000)
+                    html_content = await page.content()
+                    collected_offers = extract_multi_row_store_offers_from_html(
+                        html_content, store_name, base_product_url
+                    )
 
             if collected_offers:
                 return STATUS_FOUND, collected_offers, pyramid, reviews
@@ -3325,6 +3340,11 @@ async def main():
             "user_data_dir": profile_dir,
             "viewport": {"width": 1366, "height": 900},
             "locale": "ru-RU",
+            "user_agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
             "args": chrome_args,
         }
         if proxy_cfg:
