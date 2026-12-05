@@ -1811,11 +1811,12 @@ def build_direct_store_product_urls(store_key: str, base_domain: str, brand: str
     return urls
 
 
-async def goto_and_pass_js_challenge(page, url: str, timeout_ms: int = 22000):
+async def goto_and_pass_js_challenge(page, url: str, timeout_ms: int = 24000):
     """
-    Открывает страницу, предварительно сбрасывая вкладку через about:blank (5 мс),
-    чтобы на 100% исключить ошибку "interrupted by another navigation" от предыдущего сайта,
-    и терпеливо ждёт прохождения 5-секундной JS-проверки браузера!
+    Открывает страницу:
+    1) При ошибке перегрузки прокси (ERR_TUNNEL_CONNECTION_FAILED) ждёт 2.5с и повторяет до 3 раз;
+    2) Если после domcontentloaded страница ещё пустая (H1='' и title='') или идёт 5-секундная JS-проверка браузера,
+       ждёт до 12 секунд, пока появится контент карточки!
     """
     try:
         await page.goto("about:blank", timeout=4000)
@@ -1823,13 +1824,15 @@ async def goto_and_pass_js_challenge(page, url: str, timeout_ms: int = 22000):
         pass
 
     resp = None
-    for nav_try in range(2):
+    for nav_try in range(3):
         try:
             resp = await page.goto(url, timeout=timeout_ms, wait_until="domcontentloaded")
             break
         except Exception as e:
-            if nav_try == 0:
-                await page.wait_for_timeout(1200)
+            if nav_try < 2:
+                err_low = str(e).lower()
+                wait_ms = 2400 if ("tunnel" in err_low or "proxy" in err_low or "connection" in err_low) else 1200
+                await page.wait_for_timeout(wait_ms)
                 try:
                     await page.goto("about:blank", timeout=4000)
                 except Exception:
@@ -1843,8 +1846,10 @@ async def goto_and_pass_js_challenge(page, url: str, timeout_ms: int = 22000):
                 """() => {
                     const h1 = document.querySelector('h1') ? (document.querySelector('h1').innerText || '').trim() : '';
                     const title = (document.title || '').trim();
-                    const body = (document.body ? document.body.innerText : '').slice(0, 600).toLowerCase();
+                    const body = (document.body ? document.body.innerText : '').slice(0, 700).toLowerCase();
+                    const isEmpty = (!h1 && !title && body.length < 40);
                     const isChallenge = (
+                        isEmpty ||
                         h1.toLowerCase().includes('проверка вашего') ||
                         h1.toLowerCase().includes('checking your browser') ||
                         title.toLowerCase().includes('проверка') ||
@@ -1853,7 +1858,7 @@ async def goto_and_pass_js_challenge(page, url: str, timeout_ms: int = 22000):
                         body.includes('сейчас будет выполнена проверка вашего браузера') ||
                         body.includes('ddos-guard')
                     );
-                    return { isChallenge, h1, title };
+                    return { isChallenge, isEmpty, h1, title };
                 }"""
             )
             if not state.get("isChallenge"):
@@ -2540,6 +2545,10 @@ async def parse_aromabutik_or_orental(
             h1_text = page_validation.get("h1") or ""
             doc_title = page_validation.get("title") or ""
             low_comb = f"{h1_text} {doc_title}".lower()
+            if not h1_text and not doc_title:
+                print(f"    🛡️ [{store_name}] Пустой ответ прокси на {product_url} (HTTP status={st_code}, bodyLen={page_validation.get('bodyLen', 0)})")
+                saw_antibot_challenge = True
+                continue
             if "проверка вашего" in low_comb or "ddos-guard" in low_comb or "checking your browser" in low_comb:
                 print(f"    🛡️ [{store_name}] Антибот-заставка не пропустила прокси на {product_url} (H1='{h1_text[:45]}')")
                 saw_antibot_challenge = True
@@ -2603,7 +2612,7 @@ async def parse_aromabutik_or_orental(
             if collected_offers:
                 return STATUS_FOUND, collected_offers, pyramid, reviews
             else:
-                body_preview = await page.evaluate("() => (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').slice(0, 220)")
+                body_preview = await page.evaluate(r"() => (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').slice(0, 220)")
                 print(f"    🔎 [{store_name}] Карточка {base_product_url} (H1='{h1_text[:40]}', preview='{body_preview[:120]}'), флаконов не найдено.")
 
         # Если по прямым URL карточка не нашлась — проверяем каталог бренда (с подгрузкой)
@@ -3087,7 +3096,7 @@ def cleanup_corrupted_db_data():
 # =====================================================================
 # ВОРКЕР ОБНОВЛЕНИЯ ЦЕН, ПИРАМИД НОТ И ОТЗЫВОВ С САЙТОВ
 # =====================================================================
-async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int, low_cpu: bool = False):
+async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int, low_cpu: bool = False, direct_context=None):
     async def block_trackers_only(route):
         req = route.request
         if req.resource_type in ("media", "font"):
@@ -3105,6 +3114,13 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
         return new_p
 
     page = await create_clean_page()
+    direct_page = None
+    if direct_context is not None:
+        try:
+            direct_page = await direct_context.new_page()
+            await direct_page.route("**/*", block_trackers_only)
+        except Exception:
+            direct_page = None
     processed_since_recycle = 0
 
     while not queue.empty():
@@ -3172,7 +3188,7 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
         best_pyramid = None
         all_scraped_reviews = []
 
-        # 1. Randewoo
+        # 1. Randewoo (работает напрямую без прокси)
         if is_store_on_cooldown("randewoo"):
             r_status, r_offers, r_pyramid, r_reviews = STATUS_BLOCKED, [], None, []
         else:
@@ -3200,102 +3216,20 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
         if low_cpu:
             await asyncio.sleep(0.4)
 
-        # 2. Рив Гош
-        rg_store = {
-            "name": "Рив Гош",
-            "base": "https://rivegauche.ru",
-            "search_url": f"https://rivegauche.ru/search?text={encoded_plus}",
-            "card_sel": 'product-item, [class*="product-card"], [class*="product-item"], article',
-        }
-        if is_store_on_cooldown("rivegauche"):
-            rg_status, rg_offers, rg_pyramid, rg_reviews = STATUS_BLOCKED, [], None, []
-        else:
-            rg_status, rg_offers, rg_pyramid, rg_reviews = await parse_rivegauche_or_letu_v21(
-                page, rg_store, brand, title, known_urls.get("Рив Гош"), target_conc=target_conc
-            )
-            if rg_status == STATUS_NOT_FOUND and known_urls.get("Рив Гош"):
-                rg_status, rg_offers, rg_pyramid, rg_reviews = await parse_rivegauche_or_letu_v21(
-                    page, rg_store, brand, title, None, target_conc=target_conc
-                )
-            record_store_status("rivegauche", rg_status)
-
-        if rg_status == STATUS_FOUND:
-            found_offers.extend(rg_offers)
-        elif rg_status == STATUS_NOT_FOUND:
-            confirmed_not_found_stores.append("Рив Гош")
-        else:
-            blocked_stores.append("Рив Гош")
-
-        if rg_pyramid and not best_pyramid:
-            best_pyramid = rg_pyramid
-        if rg_reviews:
-            all_scraped_reviews.extend(rg_reviews)
-
-        if low_cpu:
-            await asyncio.sleep(0.4)
-
-        # 3. Золотое Яблоко
-        if is_store_on_cooldown("goldapple"):
-            ga_status, ga_offers, ga_pyramid, ga_reviews = STATUS_BLOCKED, [], None, []
-        else:
-            ga_status, ga_offers, ga_pyramid, ga_reviews = await parse_goldapple_v28(
-                page, brand, title, encoded_pct, known_urls.get("Золотое Яблоко"), target_conc=target_conc
-            )
-            if ga_status == STATUS_NOT_FOUND and known_urls.get("Золотое Яблоко"):
-                ga_status, ga_offers, ga_pyramid, ga_reviews = await parse_goldapple_v28(
-                    page, brand, title, encoded_pct, None, target_conc=target_conc
-                )
-            record_store_status("goldapple", ga_status)
-
-        if ga_status == STATUS_FOUND:
-            found_offers.extend(ga_offers)
-        elif ga_status == STATUS_NOT_FOUND:
-            confirmed_not_found_stores.append("Золотое Яблоко")
-        else:
-            blocked_stores.append("Золотое Яблоко")
-
-        if ga_pyramid and not best_pyramid:
-            best_pyramid = ga_pyramid
-        if ga_reviews:
-            all_scraped_reviews.extend(ga_reviews)
-
-        if low_cpu:
-            await asyncio.sleep(0.4)
-
-        # 4. Л'Этуаль
-        letu_store = {
-            "name": "Л'Этуаль",
-            "base": "https://www.letu.ru",
-            "search_url": f"https://www.letu.ru/search?Dy=1&Ntt={encoded_pct}",
-            "card_sel": '[data-at-product-tile], [class*="product-tile"], [class*="product-card"], article',
-        }
-        if is_store_on_cooldown("letoile"):
-            l_status, l_offers, l_pyramid, l_reviews = STATUS_BLOCKED, [], None, []
-        else:
-            l_status, l_offers, l_pyramid, l_reviews = await parse_rivegauche_or_letu_v21(
-                page, letu_store, brand, title, known_urls.get("Л'Этуаль"), target_conc=target_conc
-            )
-            if l_status == STATUS_NOT_FOUND and known_urls.get("Л'Этуаль"):
-                l_status, l_offers, l_pyramid, l_reviews = await parse_rivegauche_or_letu_v21(
-                    page, letu_store, brand, title, None, target_conc=target_conc
-                )
-            record_store_status("letoile", l_status)
-
-        if l_status == STATUS_FOUND:
-            found_offers.extend(l_offers)
-        elif l_status == STATUS_NOT_FOUND:
-            confirmed_not_found_stores.append("Л'Этуаль")
-        else:
-            blocked_stores.append("Л'Этуаль")
-
-        if l_pyramid and not best_pyramid:
-            best_pyramid = l_pyramid
-        if l_reviews:
-            all_scraped_reviews.extend(l_reviews)
-
-        # 4.1. ДОПОЛНИТЕЛЬНЫЕ ПРОВЕРЕННЫЕ МАГАЗИНЫ (Арома-Бутик, Оренталь, AllureParfum)
-        # Каждый магазин использует специализированный парсер с фильтрацией пробников/отливантов/уценки/тестеров!
+        # 2. НОВЫЕ ПРОВЕРЕННЫЕ МАГАЗИНЫ (Оренталь, Арома-Бутик, AllureParfum)
+        # Вызываем их СРАЗУ после Randewoo (ДО Золотого Яблока и Л'Этуаль), пока туннель прокси 100% свободен
+        # и не забит тяжёлыми таймаутами ЗЯ/ЛЭ (чтобы никогда не ловить net::ERR_TUNNEL_CONNECTION_FAILED)!
         extra_trusted_stores = [
+            {
+                "key": "orental",
+                "name": "Оренталь",
+                "base": "https://www.orental.ru",
+                "search_url": f"https://www.orental.ru/search/?q={encoded_plus}",
+                "search_urls": [
+                    f"https://www.orental.ru/search/?q={encoded_plus}",
+                ],
+                "card_sel": '[class*="product"], [class*="item"], [class*="catalog"], article',
+            },
             {
                 "key": "aromabutik",
                 "name": "Арома-Бутик",
@@ -3306,16 +3240,6 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
                     f"https://www.aroma-butik.ru/search?q={encoded_plus}",
                 ],
                 "card_sel": '[class*="product"], [class*="item"], [class*="goods"], article',
-            },
-            {
-                "key": "orental",
-                "name": "Оренталь",
-                "base": "https://www.orental.ru",
-                "search_url": f"https://www.orental.ru/search/?q={encoded_plus}",
-                "search_urls": [
-                    f"https://www.orental.ru/search/?q={encoded_plus}",
-                ],
-                "card_sel": '[class*="product"], [class*="item"], [class*="catalog"], article',
             },
             {
                 "key": "allureparfum",
@@ -3359,8 +3283,101 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
             except Exception:
                 blocked_stores.append(st_title)
 
-            if low_cpu:
-                await asyncio.sleep(0.3)
+            # Короткая пауза 0.6 сек между магазинами, чтобы прокси-сервер успевал закрывать сокеты
+            await asyncio.sleep(0.6)
+
+        # 3. Рив Гош
+        rg_store = {
+            "name": "Рив Гош",
+            "base": "https://rivegauche.ru",
+            "search_url": f"https://rivegauche.ru/search?text={encoded_plus}",
+            "card_sel": 'product-item, [class*="product-card"], [class*="product-item"], article',
+        }
+        if is_store_on_cooldown("rivegauche"):
+            rg_status, rg_offers, rg_pyramid, rg_reviews = STATUS_BLOCKED, [], None, []
+        else:
+            rg_status, rg_offers, rg_pyramid, rg_reviews = await parse_rivegauche_or_letu_v21(
+                page, rg_store, brand, title, known_urls.get("Рив Гош"), target_conc=target_conc
+            )
+            if rg_status == STATUS_NOT_FOUND and known_urls.get("Рив Гош"):
+                rg_status, rg_offers, rg_pyramid, rg_reviews = await parse_rivegauche_or_letu_v21(
+                    page, rg_store, brand, title, None, target_conc=target_conc
+                )
+            record_store_status("rivegauche", rg_status)
+
+        if rg_status == STATUS_FOUND:
+            found_offers.extend(rg_offers)
+        elif rg_status == STATUS_NOT_FOUND:
+            confirmed_not_found_stores.append("Рив Гош")
+        else:
+            blocked_stores.append("Рив Гош")
+
+        if rg_pyramid and not best_pyramid:
+            best_pyramid = rg_pyramid
+        if rg_reviews:
+            all_scraped_reviews.extend(rg_reviews)
+
+        if low_cpu:
+            await asyncio.sleep(0.4)
+
+        # 4. Золотое Яблоко
+        if is_store_on_cooldown("goldapple"):
+            ga_status, ga_offers, ga_pyramid, ga_reviews = STATUS_BLOCKED, [], None, []
+        else:
+            ga_status, ga_offers, ga_pyramid, ga_reviews = await parse_goldapple_v28(
+                page, brand, title, encoded_pct, known_urls.get("Золотое Яблоко"), target_conc=target_conc
+            )
+            if ga_status == STATUS_NOT_FOUND and known_urls.get("Золотое Яблоко"):
+                ga_status, ga_offers, ga_pyramid, ga_reviews = await parse_goldapple_v28(
+                    page, brand, title, encoded_pct, None, target_conc=target_conc
+                )
+            record_store_status("goldapple", ga_status)
+
+        if ga_status == STATUS_FOUND:
+            found_offers.extend(ga_offers)
+        elif ga_status == STATUS_NOT_FOUND:
+            confirmed_not_found_stores.append("Золотое Яблоко")
+        else:
+            blocked_stores.append("Золотое Яблоко")
+
+        if ga_pyramid and not best_pyramid:
+            best_pyramid = ga_pyramid
+        if ga_reviews:
+            all_scraped_reviews.extend(ga_reviews)
+
+        if low_cpu:
+            await asyncio.sleep(0.4)
+
+        # 5. Л'Этуаль
+        letu_store = {
+            "name": "Л'Этуаль",
+            "base": "https://www.letu.ru",
+            "search_url": f"https://www.letu.ru/search?Dy=1&Ntt={encoded_pct}",
+            "card_sel": '[data-at-product-tile], [class*="product-tile"], [class*="product-card"], article',
+        }
+        if is_store_on_cooldown("letoile"):
+            l_status, l_offers, l_pyramid, l_reviews = STATUS_BLOCKED, [], None, []
+        else:
+            l_status, l_offers, l_pyramid, l_reviews = await parse_rivegauche_or_letu_v21(
+                page, letu_store, brand, title, known_urls.get("Л'Этуаль"), target_conc=target_conc
+            )
+            if l_status == STATUS_NOT_FOUND and known_urls.get("Л'Этуаль"):
+                l_status, l_offers, l_pyramid, l_reviews = await parse_rivegauche_or_letu_v21(
+                    page, letu_store, brand, title, None, target_conc=target_conc
+                )
+            record_store_status("letoile", l_status)
+
+        if l_status == STATUS_FOUND:
+            found_offers.extend(l_offers)
+        elif l_status == STATUS_NOT_FOUND:
+            confirmed_not_found_stores.append("Л'Этуаль")
+        else:
+            blocked_stores.append("Л'Этуаль")
+
+        if l_pyramid and not best_pyramid:
+            best_pyramid = l_pyramid
+        if l_reviews:
+            all_scraped_reviews.extend(l_reviews)
 
         # 5. Запись цен в БД
         stores_to_clean = list({off["store_name"] for off in found_offers} | set(confirmed_not_found_stores))
@@ -3554,7 +3571,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v44.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v45.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
