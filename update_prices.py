@@ -2139,19 +2139,163 @@ async def extract_orental_volume_pills_only(page, base_product_url: str) -> list
     return offers
 
 
+async def extract_live_dom_multi_row_offers(
+    page,
+    store_name: str,
+    target_url: str,
+) -> list[dict]:
+    """
+    Живой DOM-парсер строк вариантов для Арома-Бутик (image_444fe4.png) и AllureParfum (image_444c44.png),
+    выполняющийся прямо внутри браузера по видимым элементам `innerText`:
+    - Находит каждую кнопку «В корзину» / «Купить» на странице;
+    - Поднимается к родительской строке варианта (в которой ровно 1 кнопка «В корзину»/«Купить» и есть «мл»);
+    - Начисто удаляет из строки зачёркнутые старые цены (`del, s, strike, line-through`) и блоки «× 4 платежа в Сплит»;
+    - Отсекает строки со словами «пробник», «тестер», «уценка», «спрей для тела», «отливант», «нет в наличии»;
+    - Извлекает точный объём («50 мл», «100 мл») и актуальную цену (включая цены с точкой «24.600 ₽» и «33.890 ₽» на Арома-Бутик
+      и «23 310 руб.» / «32 045 руб.» на AllureParfum).
+    """
+    try:
+        raw_rows = await page.evaluate(
+            r"""() => {
+                const results = [];
+                const badWords = [
+                    'нет в наличии', 'распродано', 'уведомить', 'сообщить о', 'ожидается', 'под заказ',
+                    'тестер', 'tester', 'уценка', 'уценен', 'поврежден', 'витрин', 'брак',
+                    'пробник', 'отливант', 'распив', 'миниатюра', 'семпл', 'сэмпл', 'sample',
+                    'дезодорант', 'лосьон', 'гель', 'крем', 'мыло', 'рефил', 'сменный',
+                    'набор', 'аромабокс', 'aroma box', 'спрей для', 'для тела', 'для волос',
+                    'мист', 'дымка', 'вуаль', 'после бритья', 'п/бритья', 'д/душа', 'свеча', 'масло'
+                ];
+
+                // Ищем все кнопки "В корзину" и "Купить" на странице
+                const allEls = Array.from(document.querySelectorAll('button, a, input[type="button"], input[type="submit"], span, div'));
+                const buyBtns = [];
+                for (const el of allEls) {
+                    if (el.closest('header, nav, footer, [class*="similar"], [class*="related"], [class*="recommend"], [class*="watched"], [class*="bestseller"]')) {
+                        continue;
+                    }
+                    // Берём только конечные кнопки, внутри которых нет дочерних элементов с тем же текстом
+                    const t = (el.innerText || el.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (t !== 'в корзину' && t !== 'купить') continue;
+                    const hasChildSame = Array.from(el.children).some(c => ((c.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase()) === t);
+                    if (hasChildSame) continue;
+                    buyBtns.push(el);
+                }
+
+                const seenRowNodes = new Set();
+                for (const btn of buyBtns) {
+                    let rowNode = null;
+                    let curr = btn.parentElement;
+                    for (let d = 0; d < 7 && curr && curr.tagName !== 'BODY'; d++) {
+                        const txt = (curr.innerText || '').replace(/\s+/g, ' ').trim();
+                        if (txt.length > 650) break;
+                        const lower = txt.toLowerCase();
+                        // Проверяем, сколько кнопок "в корзину" или "купить" внутри этого контейнера
+                        const buyCount = (lower.match(/(?:в корзину|купить)/g) || []).length;
+                        if (buyCount > 1) break;
+                        if (lower.includes('мл') || lower.includes('ml')) {
+                            rowNode = curr;
+                            // Продолжаем подниматься ещё на 1-2 уровня, пока buyCount === 1, чтобы захватить всю строку (название типа + объём + цену)
+                        }
+                        curr = curr.parentElement;
+                    }
+
+                    if (!rowNode || seenRowNodes.has(rowNode)) continue;
+                    seenRowNodes.add(rowNode);
+
+                    const fullRowText = (rowNode.innerText || '').replace(/[\s  ]+/g, ' ').trim();
+                    const fullRowLower = fullRowText.toLowerCase();
+
+                    if (badWords.some(bw => fullRowLower.includes(bw))) continue;
+
+                    // Собираем текст строки БЕЗ зачёркнутых старых цен (line-through / del / s / old) и без плашек Сплита ("-1165₽", "× 4 платежа")
+                    const cleanTokens = [];
+                    const walker = document.createTreeWalker(rowNode, NodeFilter.SHOW_TEXT, null);
+                    let tNode = walker.nextNode();
+                    while (tNode) {
+                        const val = (tNode.nodeValue || '').replace(/[\s  ]+/g, ' ').trim();
+                        if (val) {
+                            let p = tNode.parentElement;
+                            let skip = false;
+                            for (let k = 0; k < 4 && p && p !== rowNode; k++) {
+                                const tag = (p.tagName || '').toLowerCase();
+                                const cls = String(p.className || '').toLowerCase();
+                                const st = window.getComputedStyle(p);
+                                if (
+                                    tag === 'del' || tag === 's' || tag === 'strike' ||
+                                    (st.textDecorationLine && st.textDecorationLine.includes('line-through')) ||
+                                    (st.textDecoration && st.textDecoration.includes('line-through')) ||
+                                    cls.includes('old') || cls.includes('crossed') || cls.includes('strike') ||
+                                    cls.includes('split') || cls.includes('dolyami') || cls.includes('discount')
+                                ) {
+                                    skip = true;
+                                    break;
+                                }
+                                p = p.parentElement;
+                            }
+                            if (!skip) cleanTokens.push(val);
+                        }
+                        tNode = walker.nextNode();
+                    }
+
+                    results.push({
+                        raw: fullRowText,
+                        clean: cleanTokens.join(' ')
+                    });
+                }
+                return results;
+            }"""
+        )
+    except Exception:
+        raw_rows = []
+
+    by_vol: dict[str, dict] = {}
+    for item in (raw_rows or []):
+        txt = item.get("clean") or item.get("raw") or ""
+        # Убираем "Артикул 11164", "+984 бонуса", "-1165₽" и "× 4 платежа в Сплит"
+        txt = re.sub(r"(?i)артикул\s*[:#№]?\s*\d+", " ", txt)
+        txt = re.sub(r"\+\s*\d+\s*бонус\w*", " ", txt, flags=re.IGNORECASE)
+        txt = re.sub(r"[-−–]\s*\d[\d\s.]*\s*(?:₽|руб\.?|%)", " ", txt, flags=re.IGNORECASE)
+        txt = re.sub(r"\d[\d\s.]*\s*(?:₽|руб\.?)?\s*[xх×*]\s*4\s*(?:в\s*сплит|платеж\w*|долями)?", " ", txt, flags=re.IGNORECASE)
+
+        vol_m = re.search(r"\b(\d{1,3}(?:[.,]\d)?)\s*(?:мл|ml)\.?(?:\b|\s|,|$)", txt, re.IGNORECASE)
+        if not vol_m:
+            continue
+        vol_float = float(vol_m.group(1).replace(",", "."))
+        if vol_float < 15.0:
+            continue
+        vol_str = format_vol(vol_float)
+        if not vol_str:
+            continue
+
+        # Склеиваем разделители тысяч: пробелы и точки ("24.600 ₽" -> "24600 ₽", "23 310 руб." -> "23310 руб.")
+        joined = re.sub(r"\b(\d{1,3})(?:[\s  ]+|\.)(\d{3})\b", r"\1\2", txt)
+        matches = re.findall(r"\b(\d{4,6})\s*\.?\s*(?:₽|руб\.?|р\.)", joined, re.IGNORECASE)
+        valid_prices = [
+            int(p) for p in matches
+            if 1500 <= int(p) <= 180000 and (vol_float < 30.0 or (int(p) / vol_float) >= 22.0)
+        ]
+        if valid_prices:
+            # Первая (и минимальная не зачёркнутая) валидная цена в строке
+            chosen_p = min(valid_prices)
+            if vol_str not in by_vol or chosen_p < by_vol[vol_str]["price"]:
+                by_vol[vol_str] = {
+                    "store_name": store_name,
+                    "volume": vol_str,
+                    "price": chosen_p,
+                    "store_url": target_url,
+                }
+
+    return list(by_vol.values())
+
+
 def extract_multi_row_store_offers_from_html(
     html_content: str,
     store_name: str,
     target_url: str,
 ) -> list[dict]:
     """
-    Точный построчный парсер таблиц вариантов для Арома-Бутик и AllureParfum:
-    1) Режет страницу на отдельные строки вариантов по кнопкам «В корзину» / «Купить» и по «Артикул NNNNN»;
-    2) Внутри каждой позиции оставляет только кусок текста ПОСЛЕ последнего «Отложить в мои желания» / «В корзину»,
-       чтобы слово «(пробник)» или «(уценка)» из предыдущей строки никогда не попадало в соседнюю строку!
-    3) Поддерживает цены с точкой-разделителем тысяч на Арома-Бутик («24.600 ₽», «34.100 ₽»)
-       и цены с точкой перед рублями на AllureParfum («21 640. руб. 24 320 руб.»);
-    4) Жёстко отсекает пробники, отливанты, тестеры и уценку.
+    Резервный HTML-парсер таблиц вариантов для Арома-Бутик (image_444fe4.png) и AllureParfum (image_444c44.png).
     """
     psoup = BeautifulSoup(html_content, "html.parser")
     by_vol: dict[str, dict] = {}
@@ -2190,11 +2334,10 @@ def extract_multi_row_store_offers_from_html(
             }
 
     def _parse_prices_from_cleaned_row(txt: str) -> list[int]:
-        joined = re.sub(r"\b(\d{1,3})(?:[\s\xa0\u202f]+|\.)(\d{3})\b", r"\1\2", txt)
+        joined = re.sub(r"\b(\d{1,3})(?:[\s  ]+|\.)(\d{3})\b", r"\1\2", txt)
         matches = re.findall(r"\b(\d{4,6})\s*\.?\s*(?:₽|руб\.?|р\.)", joined, re.IGNORECASE)
         return [int(p) for p in matches if 1500 <= int(p) <= 180000]
 
-    # 1. Ищем контейнеры строк в DOM
     rows = psoup.select(
         ".goods-table__row, .product-offers__row, .product-variants__item, "
         ".b-productVariants__item, [class*='offer'], [class*='variant'], "
@@ -2240,15 +2383,12 @@ def extract_multi_row_store_offers_from_html(
         if valid_prices:
             _register_offer(vol_float, min(valid_prices))
 
-    # 2. Построчный разбор по кнопкам «В корзину» / «Купить» (независимо от CSS-классов!)
     full_page_text = psoup.get_text(" ", strip=True)
     for stop_footer in ("Похожие товары", "Вы недавно смотрели", "Вы смотрели", "Хиты продаж", "Смотреть все товары"):
         if stop_footer in full_page_text:
             full_page_text = full_page_text.split(stop_footer, 1)[0]
 
     for chunk in re.split(r"(?i)(?:В\s+корзину|Купить)", full_page_text):
-        # На AllureParfum предыдущая строка заканчивается на «Купить. Отложить в мои желания.»,
-        # поэтому если в начале chunk осталось «Отложить в мои желания» от прошлой кнопки, отрезаем всё до названия типа («парфюмерная вода», «туалетная вода», «духи», «одеколон»)!
         tail = chunk[-280:] if len(chunk) > 280 else chunk
         type_splits = list(re.finditer(r"(?i)(?:парфюмерная\s+вода|туалетная\s+вода|духи|одеколон|экстракт)", tail))
         if type_splits:
@@ -2287,8 +2427,8 @@ async def parse_aromabutik_or_orental(
 ) -> tuple[str, list[dict], dict | None, list[dict]]:
     """
     Диспетчер трёх новых магазинов с индивидуальной логикой для каждого:
-    - Оренталь: использует `extract_orental_volume_pills_only` (строго таблетки `<число> мл` в зоне «Объём», без `extract_multi_row_store_offers_from_html`, чтобы никогда не цеплять «Скидка 30%» из похожих товаров!)
-    - Арома-Бутик и AllureParfum: используют `extract_multi_row_store_offers_from_html` (построчный разбор таблицы артикулов и цен с точкой).
+    - Оренталь: использует `extract_orental_volume_pills_only`
+    - Арома-Бутик и AllureParfum: используют живой DOM-парсер `extract_live_dom_multi_row_offers` + резервный `extract_multi_row_store_offers_from_html`
     """
     store_key = store_cfg.get("key") or ""
     store_name = store_cfg["name"]
@@ -2317,7 +2457,7 @@ async def parse_aromabutik_or_orental(
 
             if store_key in ("aromabutik", "allureparfum"):
                 try:
-                    await page.evaluate("window.scrollTo(0, 400)")
+                    await page.evaluate("window.scrollTo(0, 420)")
                     await page.wait_for_timeout(600)
                 except Exception:
                     pass
@@ -2341,25 +2481,29 @@ async def parse_aromabutik_or_orental(
             base_product_url = page.url.split("?")[0]
 
             if store_key == "orental":
-                # На Орентале берём ТОЛЬКО реальные таблетки объёма («50 мл», «100 мл») из блока «Объём»!
                 collected_offers = await extract_orental_volume_pills_only(page, base_product_url)
             else:
-                # На Арома-Бутик и AllureParfum разбираем строки таблицы с артикулами и ценами
-                collected_offers = extract_multi_row_store_offers_from_html(
+                # 1. Сначала запускаем живой DOM-парсер по видимым кнопкам «В корзину» / «Купить»
+                collected_offers = await extract_live_dom_multi_row_offers(
+                    page, store_name, base_product_url
+                )
+                # 2. Дополняем из HTML-парсера, если какой-то объём был вне видимой зоны
+                html_offers = extract_multi_row_store_offers_from_html(
                     html_content, store_name, base_product_url
                 )
-                if not collected_offers:
-                    await page.wait_for_timeout(1000)
-                    html_content = await page.content()
-                    collected_offers = extract_multi_row_store_offers_from_html(
-                        html_content, store_name, base_product_url
-                    )
+                seen_v = {o["volume"] for o in collected_offers}
+                for ho in html_offers:
+                    if ho["volume"] not in seen_v:
+                        collected_offers.append(ho)
 
             if collected_offers:
                 return STATUS_FOUND, collected_offers, pyramid, reviews
+            else:
+                print(f"    🔎 [{store_name}] Открыта карточка {base_product_url} (H1='{h1_text[:40]}'), но подходящих флаконов в наличии не найдено.")
 
         return STATUS_NOT_FOUND, [], None, []
-    except Exception:
+    except Exception as e:
+        print(f"    ⚠️ [{store_name}] Ошибка при проверке {brand} — {title}: {e}")
         return STATUS_BLOCKED, [], None, []
 
 
