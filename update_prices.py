@@ -1813,11 +1813,12 @@ def build_direct_store_product_urls(store_key: str, base_domain: str, brand: str
 
 async def goto_and_pass_js_challenge(page, url: str, timeout_ms: int = 22000):
     """
-    Открывает страницу (предварительно останавливая предыдущую навигацию, чтобы не ловить
-    "interrupted by another navigation") и терпеливо ждёт прохождения 5-секундной JS-проверки браузера!
+    Открывает страницу, предварительно сбрасывая вкладку через about:blank (5 мс),
+    чтобы на 100% исключить ошибку "interrupted by another navigation" от предыдущего сайта,
+    и терпеливо ждёт прохождения 5-секундной JS-проверки браузера!
     """
     try:
-        await page.evaluate("() => { try { window.stop(); } catch (e) {} }")
+        await page.goto("about:blank", timeout=4000)
     except Exception:
         pass
 
@@ -1827,10 +1828,10 @@ async def goto_and_pass_js_challenge(page, url: str, timeout_ms: int = 22000):
             resp = await page.goto(url, timeout=timeout_ms, wait_until="domcontentloaded")
             break
         except Exception as e:
-            if nav_try == 0 and ("interrupted" in str(e).lower() or "navigation" in str(e).lower()):
-                await page.wait_for_timeout(1500)
+            if nav_try == 0:
+                await page.wait_for_timeout(1200)
                 try:
-                    await page.goto("about:blank", timeout=5000)
+                    await page.goto("about:blank", timeout=4000)
                 except Exception:
                     pass
                 continue
@@ -2237,10 +2238,9 @@ async def extract_live_dom_multi_row_offers(
                     if (el.closest('header, nav, footer, [class*="similar"], [class*="related"], [class*="recommend"], [class*="watched"], [class*="bestseller"]')) {
                         continue;
                     }
-                    // Берём только конечные кнопки, внутри которых нет дочерних элементов с тем же текстом
-                    const t = (el.innerText || el.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    const t = (el.innerText || el.value || el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
                     if (t !== 'в корзину' && t !== 'купить') continue;
-                    const hasChildSame = Array.from(el.children).some(c => ((c.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase()) === t);
+                    const hasChildSame = Array.from(el.children).some(c => ((c.innerText || c.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase()) === t);
                     if (hasChildSame) continue;
                     buyBtns.push(el);
                 }
@@ -2554,21 +2554,38 @@ async def parse_aromabutik_or_orental(
             base_product_url = page.url.split("?")[0]
 
             if store_key == "orental":
-                collected_offers = await extract_orental_volume_pills_only(page, base_product_url)
+                # Используем проверенный интерактивный кликер объёмов (который нашёл 50 мл=25035₽ и 100 мл=33431₽),
+                # но отсекаем любые голые цифры из бейджей скидок ("30 мл" из "-30%", "60 мл"), проверяя наличие кнопки "<число> мл" на странице!
+                raw_or_offers = await extract_volumes_and_prices_on_product_page(
+                    page, store_name, base_product_url, ""
+                )
+                explicit_ml_labels = await page.evaluate(
+                    r"""() => {
+                        const out = [];
+                        const badWords = ['тестер', 'tester', 'сэмпл', 'семпл', 'sample', 'пробник', 'отливант', 'распив', 'уценка', 'спрей'];
+                        for (const el of document.querySelectorAll('button, a, label, li, div, span')) {
+                            if (el.closest('header, nav, footer, [class*="similar"], [class*="recommend"], [class*="related"], [class*="watched"]')) continue;
+                            const t = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                            if (!t || t.length > 24) continue;
+                            if (badWords.some(bw => t.includes(bw))) continue;
+                            const m = t.match(/^(\d{1,3}(?:[.,]\d)?)\s*(?:мл|ml)$/i);
+                            if (m) out.push(m[1].replace(',', '.') + ' мл');
+                        }
+                        return out;
+                    }"""
+                )
+                allowed_ml_set = set(explicit_ml_labels or [])
+                for ro in raw_or_offers:
+                    v_label = ro["volume"].lower().strip()
+                    m_v = re.match(r"^(\d+(?:[.,]\d+)?)", v_label)
+                    vf = float(m_v.group(1).replace(",", ".")) if m_v else 50.0
+                    if vf < 15.0 or ro["price"] < 2200 or (vf >= 30.0 and (ro["price"] / vf) < 25.0):
+                        continue
+                    if allowed_ml_set and v_label not in allowed_ml_set:
+                        continue
+                    collected_offers.append(ro)
                 if not collected_offers:
-                    raw_or_offers = await extract_volumes_and_prices_on_product_page(
-                        page, store_name, base_product_url, ""
-                    )
-                    # Отсекаем фантомные числа из бейджей скидок ("30 мл" из "-30%" или "60 мл"), проверяя, что текст "<объём>" реально есть в блоке Объём
-                    body_low = BeautifulSoup(html_content, "html.parser").get_text(" ", strip=True).lower()
-                    for ro in raw_or_offers:
-                        v_label = ro["volume"].lower()
-                        # На Орентале у реального объёма всегда написано "<число> мл" рядом с кнопками выбора
-                        if v_label in body_low:
-                            m_v = re.match(r"^(\d+)", v_label)
-                            vf = float(m_v.group(1)) if m_v else 50.0
-                            if vf in (50.0, 75.0, 80.0, 85.0, 90.0, 100.0, 120.0, 125.0, 150.0, 200.0) and ro["price"] >= 2200 and (ro["price"] / vf) >= 25.0:
-                                collected_offers.append(ro)
+                    collected_offers = await extract_orental_volume_pills_only(page, base_product_url)
             else:
                 # 1. Сначала запускаем живой DOM-парсер по видимым кнопкам «В корзину» / «Купить»
                 collected_offers = await extract_live_dom_multi_row_offers(
@@ -2586,7 +2603,38 @@ async def parse_aromabutik_or_orental(
             if collected_offers:
                 return STATUS_FOUND, collected_offers, pyramid, reviews
             else:
-                print(f"    🔎 [{store_name}] Открыта карточка {base_product_url} (H1='{h1_text[:45]}', title='{doc_title[:45]}'), но подходящих флаконов не найдено.")
+                body_preview = await page.evaluate("() => (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').slice(0, 220)")
+                print(f"    🔎 [{store_name}] Карточка {base_product_url} (H1='{h1_text[:40]}', preview='{body_preview[:120]}'), флаконов не найдено.")
+
+        # Если по прямым URL карточка не нашлась — проверяем каталог бренда (с подгрузкой)
+        b_low = strip_accents(brand).lower().strip()
+        cache_key = f"{store_key}:{b_low}"
+        if cache_key not in STORE_BRAND_CATALOG_CACHE:
+            extra_brand_cards = await get_or_load_store_brand_cards(page, store_key, store_cfg["base"], brand)
+            for cand in extra_brand_cards:
+                cleaned_cand_text = re.sub(
+                    r"(?i)(?:есть\s+)?пробник\w*(?:\s+духов)?|отливант\w*|распив\w*|тестер\w*|женск\w+|мужск\w+|туалетная\s+вода|парфюмерная\s+вода",
+                    " ",
+                    cand["text"],
+                )
+                href_slug = cand["href"].split("?")[0].rstrip("/").split("/")[-1].replace(".html", "")
+                if is_strict_match(f"{brand} {cleaned_cand_text}", brand, title, href_slug, check_flankers=True, target_conc=None):
+                    full_u = urljoin(store_cfg["base"], cand["href"].split("?")[0])
+                    if all(full_u != ex_u for ex_u, _ in candidate_urls):
+                        try:
+                            await goto_and_pass_js_challenge(page, full_u, timeout_ms=20000)
+                            await page.wait_for_timeout(1000)
+                            html_c = await page.content()
+                            base_u = page.url.split("?")[0]
+                            offs = (
+                                await extract_orental_volume_pills_only(page, base_u)
+                                if store_key == "orental"
+                                else (await extract_live_dom_multi_row_offers(page, store_name, base_u) or extract_multi_row_store_offers_from_html(html_c, store_name, base_u))
+                            )
+                            if offs:
+                                return STATUS_FOUND, offs, extract_pyramid_from_html(html_c), []
+                        except Exception:
+                            pass
 
         if saw_antibot_challenge:
             return STATUS_BLOCKED, [], None, []
@@ -3506,7 +3554,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v43.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v44.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
