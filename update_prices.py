@@ -1813,11 +1813,29 @@ def build_direct_store_product_urls(store_key: str, base_domain: str, brand: str
 
 async def goto_and_pass_js_challenge(page, url: str, timeout_ms: int = 22000):
     """
-    Открывает страницу и, если сайт показывает 5-секундную JS-заставку
-    («Сейчас будет выполнена проверка вашего браузера», «DDoS-Guard», «Подождите, идет проверка»),
-    терпеливо ждёт до 14 секунд с движением мыши, пока JS-челлендж перенаправит на карточку товара!
+    Открывает страницу (предварительно останавливая предыдущую навигацию, чтобы не ловить
+    "interrupted by another navigation") и терпеливо ждёт прохождения 5-секундной JS-проверки браузера!
     """
-    resp = await page.goto(url, timeout=timeout_ms, wait_until="domcontentloaded")
+    try:
+        await page.evaluate("() => { try { window.stop(); } catch (e) {} }")
+    except Exception:
+        pass
+
+    resp = None
+    for nav_try in range(2):
+        try:
+            resp = await page.goto(url, timeout=timeout_ms, wait_until="domcontentloaded")
+            break
+        except Exception as e:
+            if nav_try == 0 and ("interrupted" in str(e).lower() or "navigation" in str(e).lower()):
+                await page.wait_for_timeout(1500)
+                try:
+                    await page.goto("about:blank", timeout=5000)
+                except Exception:
+                    pass
+                continue
+            raise
+
     for attempt in range(12):
         try:
             state = await page.evaluate(
@@ -1955,13 +1973,15 @@ async def _collect_new_store_candidate_urls(page, store_cfg: dict, brand: str, t
     base_domain = store_cfg["base"]
     candidate_urls: list[tuple[str, str]] = []
 
-    # 1. Прямые предсказуемые URL карточки (мгновенное попадание в карточку за 1 шаг!)
+    # 1. Прямые предсказуемые URL карточки (мгновенное попадание в карточку за 1 шаг без лишних переходов!)
     for direct_u in build_direct_store_product_urls(store_key, base_domain, brand, title):
         if all(direct_u != u for u, _ in candidate_urls):
             candidate_urls.append((direct_u, f"{brand} {title}"))
 
-    # 2. Кэшированный каталог бренда
-    brand_cards = await get_or_load_store_brand_cards(page, store_key, base_domain, brand)
+    # 2. Если каталог бренда УЖЕ есть в памяти — сразу добавляем точную ссылку на первое место (без лишних сетевых запросов)
+    b_low = strip_accents(brand).lower().strip()
+    cache_key = f"{store_key}:{b_low}"
+    brand_cards = STORE_BRAND_CATALOG_CACHE.get(cache_key) or []
     for cand in brand_cards:
         cleaned_cand_text = re.sub(
             r"(?i)(?:есть\s+)?пробник\w*(?:\s+духов)?|отливант\w*|распив\w*|тестер\w*|женск\w+|мужск\w+|туалетная\s+вода|парфюмерная\s+вода",
@@ -1972,10 +1992,12 @@ async def _collect_new_store_candidate_urls(page, store_cfg: dict, brand: str, t
         if is_strict_match(f"{brand} {cleaned_cand_text}", brand, title, href_slug, check_flankers=True, target_conc=None):
             full_u = urljoin(base_domain, cand["href"].split("?")[0])
             if all(full_u != u for u, _ in candidate_urls):
-                # Ставим найденную в каталоге бренда точную ссылку на первое место!
                 candidate_urls.insert(0, (full_u, cand["text"]))
 
-    # 3. Поисковые URL магазина
+    # 3. Поисковые URL магазина запускаем ТОЛЬКО если прямых URL нет (чтобы не тратить время и не ловить конфликты навигации со старой страницей поиска)
+    if candidate_urls:
+        return candidate_urls[:6]
+
     search_urls_to_try = store_cfg.get("search_urls") or [store_cfg["search_url"]]
     for s_url in search_urls_to_try:
         if len(candidate_urls) >= 5:
@@ -3484,7 +3506,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v42.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v43.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
