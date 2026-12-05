@@ -1811,14 +1811,14 @@ def build_direct_store_product_urls(store_key: str, base_domain: str, brand: str
     return urls
 
 
-async def goto_and_pass_js_challenge(page, url: str, timeout_ms: int = 20000):
+async def goto_and_pass_js_challenge(page, url: str, timeout_ms: int = 22000):
     """
     Открывает страницу и, если сайт показывает 5-секундную JS-заставку
     («Сейчас будет выполнена проверка вашего браузера», «DDoS-Guard», «Подождите, идет проверка»),
-    терпеливо ждёт до 10 секунд, пока JS-челлендж сам перенаправит на настоящую карточку товара!
+    терпеливо ждёт до 14 секунд с движением мыши, пока JS-челлендж перенаправит на карточку товара!
     """
     resp = await page.goto(url, timeout=timeout_ms, wait_until="domcontentloaded")
-    for attempt in range(10):
+    for attempt in range(12):
         try:
             state = await page.evaluate(
                 """() => {
@@ -1834,11 +1834,15 @@ async def goto_and_pass_js_challenge(page, url: str, timeout_ms: int = 20000):
                         body.includes('сейчас будет выполнена проверка вашего браузера') ||
                         body.includes('ddos-guard')
                     );
-                    return { isChallenge, h1, title, status: document.readyState };
+                    return { isChallenge, h1, title };
                 }"""
             )
             if not state.get("isChallenge"):
                 break
+            try:
+                await page.mouse.move(120 + attempt * 15, 200 + attempt * 10)
+            except Exception:
+                pass
             await page.wait_for_timeout(1200)
         except Exception:
             await page.wait_for_timeout(1000)
@@ -2482,15 +2486,18 @@ async def parse_aromabutik_or_orental(
         if not candidate_urls:
             return STATUS_NOT_FOUND, [], None, []
 
+        saw_antibot_challenge = False
         for product_url, _ in candidate_urls[:6]:
             try:
                 if page.url.split("?")[0] != product_url.split("?")[0]:
-                    resp = await goto_and_pass_js_challenge(page, product_url, timeout_ms=20000)
-                    # НЕ отбрасываем resp.status == 403 или 503, так как DDoS-Guard отдаёт 403 на время JS-проверки, а потом открывает страницу!
-                    if resp and resp.status in (404, 410):
+                    resp = await goto_and_pass_js_challenge(page, product_url, timeout_ms=22000)
+                    st_code = resp.status if resp else 0
+                    if st_code in (404, 410):
                         continue
                     await page.wait_for_timeout(900)
-            except Exception:
+            except Exception as nav_err:
+                print(f"    ⚠️ [{store_name}] Таймаут/ошибка перехода на {product_url}: {nav_err}")
+                saw_antibot_challenge = True
                 continue
 
             if store_key in ("aromabutik", "allureparfum"):
@@ -2510,6 +2517,11 @@ async def parse_aromabutik_or_orental(
             )
             h1_text = page_validation.get("h1") or ""
             doc_title = page_validation.get("title") or ""
+            low_comb = f"{h1_text} {doc_title}".lower()
+            if "проверка вашего" in low_comb or "ddos-guard" in low_comb or "checking your browser" in low_comb:
+                print(f"    🛡️ [{store_name}] Антибот-заставка не пропустила прокси на {product_url} (H1='{h1_text[:45]}')")
+                saw_antibot_challenge = True
+                continue
             if not _is_new_store_page_match(brand, title, h1_text, doc_title, page.url, target_conc=target_conc):
                 print(f"    ℹ️ [{store_name}] Пропуск URL {product_url} (H1='{h1_text[:45]}', title='{doc_title[:45]}')")
                 continue
@@ -2521,6 +2533,20 @@ async def parse_aromabutik_or_orental(
 
             if store_key == "orental":
                 collected_offers = await extract_orental_volume_pills_only(page, base_product_url)
+                if not collected_offers:
+                    raw_or_offers = await extract_volumes_and_prices_on_product_page(
+                        page, store_name, base_product_url, ""
+                    )
+                    # Отсекаем фантомные числа из бейджей скидок ("30 мл" из "-30%" или "60 мл"), проверяя, что текст "<объём>" реально есть в блоке Объём
+                    body_low = BeautifulSoup(html_content, "html.parser").get_text(" ", strip=True).lower()
+                    for ro in raw_or_offers:
+                        v_label = ro["volume"].lower()
+                        # На Орентале у реального объёма всегда написано "<число> мл" рядом с кнопками выбора
+                        if v_label in body_low:
+                            m_v = re.match(r"^(\d+)", v_label)
+                            vf = float(m_v.group(1)) if m_v else 50.0
+                            if vf in (50.0, 75.0, 80.0, 85.0, 90.0, 100.0, 120.0, 125.0, 150.0, 200.0) and ro["price"] >= 2200 and (ro["price"] / vf) >= 25.0:
+                                collected_offers.append(ro)
             else:
                 # 1. Сначала запускаем живой DOM-парсер по видимым кнопкам «В корзину» / «Купить»
                 collected_offers = await extract_live_dom_multi_row_offers(
@@ -2538,8 +2564,10 @@ async def parse_aromabutik_or_orental(
             if collected_offers:
                 return STATUS_FOUND, collected_offers, pyramid, reviews
             else:
-                print(f"    🔎 [{store_name}] Открыта карточка {base_product_url} (H1='{h1_text[:40]}'), но подходящих флаконов в наличии не найдено.")
+                print(f"    🔎 [{store_name}] Открыта карточка {base_product_url} (H1='{h1_text[:45]}', title='{doc_title[:45]}'), но подходящих флаконов не найдено.")
 
+        if saw_antibot_challenge:
+            return STATUS_BLOCKED, [], None, []
         return STATUS_NOT_FOUND, [], None, []
     except Exception as e:
         print(f"    ⚠️ [{store_name}] Ошибка при проверке {brand} — {title}: {e}")
@@ -3399,7 +3427,7 @@ def parse_playwright_proxy(raw_proxy: str | None) -> dict | None:
 
     cfg = {
         "server": f"http://{host_port}",
-        "bypass": "randewoo.ru,*.randewoo.ru,aroma-butik.ru,*.aroma-butik.ru,allureparfum.ru,*.allureparfum.ru,*.supabase.co",
+        "bypass": "randewoo.ru,*.randewoo.ru,*.supabase.co",
     }
     if username and password:
         cfg["username"] = username
@@ -3456,7 +3484,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v40.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v42.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
