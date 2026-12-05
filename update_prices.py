@@ -2551,30 +2551,78 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
             return offers, pyr
 
     # Резервный канал: если Арома-Бутик заблокировал IP по гео-фильтру (403 Error Forbidden),
-    # достаём проиндексированные строки таблицы карточки («парфюмерная вода, 50 мл, 24.600 ₽ ... В корзину»
-    # и «парфюмерная вода, 100 мл, 34.100 ₽ ... В корзину») прицельными запросами к поисковому индексу по объёмам!
+    # достаём проиндексированные строки таблицы карточки из поискового индекса (Google / Yahoo / Bing / DuckDuckGo)
+    # специализированным парсером сниппетов Арома-Бутика (который не удаляет <div class="item"> поисковой выдачи)!
+    def _parse_ab_snippets(raw_search_html: str, target_u: str) -> list[dict]:
+        sp_soup = BeautifulSoup(raw_search_html, "html.parser")
+        sp_text = sp_soup.get_text(" ", strip=True)
+        found_map: dict[str, dict] = {}
+
+        # Паттерн 1: точная строка таблицы Арома-Бутик из сниппета:
+        # "парфюмерная вода, 50 мл, 24.600 ₽" или "парфюмерная вода, 100 мл, парфюмерная вода, 100 мл, 34.100 ₽"
+        for m_row in re.finditer(
+            r"(?i)(?:парфюмерная\s+вода|туалетная\s+вода|духи|одеколон|экстракт)\s*,\s*(\d{1,3}(?:[.,]\d)?)\s*мл\b([^;\n₽]{0,65}?)\b(\d{1,3}[.\s  ]\d{3}|\d{4,6})\s*(?:₽|руб\.?|р\.)",
+            sp_text,
+        ):
+            v_fl = float(m_row.group(1).replace(",", "."))
+            middle = m_row.group(2).lower()
+            if v_fl < 15.0:
+                continue
+            if any(bw in middle for bw in ("тестер", "tester", "пробник", "уценка", "отливант", "сэмпл", "спрей")):
+                continue
+            p_clean = int(re.sub(r"\D", "", m_row.group(3)))
+            if 1500 <= p_clean <= 180000 and (v_fl < 30.0 or (p_clean / v_fl) >= 22.0):
+                v_label = format_vol(v_fl)
+                if v_label and (v_label not in found_map or p_clean < found_map[v_label]["price"]):
+                    found_map[v_label] = {
+                        "store_name": store_name,
+                        "volume": v_label,
+                        "price": p_clean,
+                        "store_url": target_u,
+                    }
+
+        # Паттерн 2: из заголовка/мета-описания Арома-Бутик ("цены от 3570 р. за 100 мл", если минимальный объём >= 30 мл)
+        for m_meta in re.finditer(
+            r"(?i)цены\s+от\s+(\d{1,3}[.\s]?\d{3}|\d{4,6})\s*(?:р\.|руб\.?|₽)\s+за\s+(\d{2,3})\s*мл",
+            sp_text,
+        ):
+            p_clean = int(re.sub(r"\D", "", m_meta.group(1)))
+            v_fl = float(m_meta.group(2))
+            if v_fl >= 30.0 and 1800 <= p_clean <= 180000 and (p_clean / v_fl) >= 22.0:
+                v_label = format_vol(v_fl)
+                if v_label and v_label not in found_map:
+                    found_map[v_label] = {
+                        "store_name": store_name,
+                        "volume": v_label,
+                        "price": p_clean,
+                        "store_url": target_u,
+                    }
+
+        return list(found_map.values())
+
     clean_b_t = f"{brand} {title}".strip()
     volume_queries = [
         quote_plus(f'site:aroma-butik.ru/product/{url_slug} "50 мл"'),
         quote_plus(f'site:aroma-butik.ru/product/{url_slug} "100 мл"'),
-        quote_plus(f'site:aroma-butik.ru/product/ "{clean_b_t}" "В корзину"'),
+        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "В корзину"'),
+        quote_plus(f'site:aroma-butik.ru/product/ "{clean_b_t}" "мл"'),
     ]
 
     collected_by_vol: dict[str, dict] = {}
     for vq in volume_queries:
         for engine_tpl in (
+            f"https://www.google.com/search?q={vq}&hl=ru",
             f"https://search.yahoo.com/search?p={vq}",
             f"https://www.bing.com/search?q={vq}",
             f"https://html.duckduckgo.com/html/?q={vq}",
         ):
             try:
-                await page.goto(engine_tpl, timeout=15000, wait_until="domcontentloaded")
-                await page.wait_for_timeout(900)
+                await page.goto(engine_tpl, timeout=14000, wait_until="domcontentloaded")
+                await page.wait_for_timeout(800)
                 s_html = await page.content()
-                # Проверяем, что в выдаче действительно есть ссылка на наш продукт aroma-butik.ru/product/...
-                if url_slug.lower() not in s_html.lower() and not is_strict_match(s_html[:4000], brand, title, url_slug, check_flankers=True, target_conc=None):
+                if url_slug.lower() not in s_html.lower() and "aroma-butik.ru/product/" not in s_html.lower():
                     continue
-                s_offers = extract_multi_row_store_offers_from_html(s_html, store_name, product_url.split("?")[0])
+                s_offers = _parse_ab_snippets(s_html, product_url.split("?")[0])
                 if s_offers:
                     for off in s_offers:
                         v_k = off["volume"]
@@ -3628,7 +3676,7 @@ def parse_playwright_proxy(raw_proxy: str | None) -> dict | None:
 
     cfg = {
         "server": f"http://{host_port}",
-        "bypass": "randewoo.ru,*.randewoo.ru,orental.ru,*.orental.ru,r.jina.ai,api.codetabs.com,api.allorigins.win,corsproxy.io,search.yahoo.com,*.duckduckgo.com,*.bing.com,*.supabase.co",
+        "bypass": "randewoo.ru,*.randewoo.ru,orental.ru,*.orental.ru,r.jina.ai,api.codetabs.com,api.allorigins.win,corsproxy.io,*.google.com,search.yahoo.com,*.duckduckgo.com,*.bing.com,*.supabase.co",
     }
     if username and password:
         cfg["username"] = username
@@ -3685,7 +3733,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v49.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v50.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
