@@ -2550,24 +2550,42 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
             pyr = extract_pyramid_from_html(raw_text)
             return offers, pyr
 
-    # Резервный канал: если все 4 шлюза тоже получили 403 от Арома-Бутик, читаем проиндексированные строки карточки
-    # («парфюмерная вода, 50 мл, 24.600 ₽ ... В корзину» и «парфюмерная вода, 100 мл, 34.100 ₽ ... В корзину») из поискового индекса!
-    q_ab1 = quote_plus(f"site:aroma-butik.ru/product/{url_slug} В корзину")
-    q_ab2 = quote_plus(f"site:aroma-butik.ru/product/{url_slug} мл")
-    for search_engine in (
-        f"https://search.yahoo.com/search?p={q_ab1}",
-        f"https://html.duckduckgo.com/html/?q={q_ab1}",
-        f"https://www.bing.com/search?q={q_ab2}",
-    ):
-        try:
-            await page.goto(search_engine, timeout=15000, wait_until="domcontentloaded")
-            await page.wait_for_timeout(1000)
-            s_html = await page.content()
-            s_offers = extract_multi_row_store_offers_from_html(s_html, store_name, product_url.split("?")[0])
-            if s_offers:
-                return s_offers, None
-        except Exception:
-            continue
+    # Резервный канал: если Арома-Бутик заблокировал IP по гео-фильтру (403 Error Forbidden),
+    # достаём проиндексированные строки таблицы карточки («парфюмерная вода, 50 мл, 24.600 ₽ ... В корзину»
+    # и «парфюмерная вода, 100 мл, 34.100 ₽ ... В корзину») прицельными запросами к поисковому индексу по объёмам!
+    clean_b_t = f"{brand} {title}".strip()
+    volume_queries = [
+        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "50 мл"'),
+        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "100 мл"'),
+        quote_plus(f'site:aroma-butik.ru/product/ "{clean_b_t}" "В корзину"'),
+    ]
+
+    collected_by_vol: dict[str, dict] = {}
+    for vq in volume_queries:
+        for engine_tpl in (
+            f"https://search.yahoo.com/search?p={vq}",
+            f"https://www.bing.com/search?q={vq}",
+            f"https://html.duckduckgo.com/html/?q={vq}",
+        ):
+            try:
+                await page.goto(engine_tpl, timeout=15000, wait_until="domcontentloaded")
+                await page.wait_for_timeout(900)
+                s_html = await page.content()
+                # Проверяем, что в выдаче действительно есть ссылка на наш продукт aroma-butik.ru/product/...
+                if url_slug.lower() not in s_html.lower() and not is_strict_match(s_html[:4000], brand, title, url_slug, check_flankers=True, target_conc=None):
+                    continue
+                s_offers = extract_multi_row_store_offers_from_html(s_html, store_name, product_url.split("?")[0])
+                if s_offers:
+                    for off in s_offers:
+                        v_k = off["volume"]
+                        if v_k not in collected_by_vol or off["price"] < collected_by_vol[v_k]["price"]:
+                            collected_by_vol[v_k] = off
+                    break
+            except Exception:
+                continue
+
+    if collected_by_vol:
+        return list(collected_by_vol.values()), None
 
     return [], None
 
@@ -2639,13 +2657,14 @@ async def parse_aromabutik_or_orental(
                 saw_antibot_challenge = True
                 continue
             if any(w in low_comb for w in ("проверка вашего", "ddos-guard", "checking your browser", "403 error forbidden", "доступ к сайту", "access denied", "forbidden")):
+                print(f"    🛡️ [{store_name}] Антибот/403 на {product_url} (preview='{body_snip[:90]}')")
+                saw_antibot_challenge = True
                 if store_key == "aromabutik":
                     gw_offers, gw_pyr = await fetch_aromabutik_via_mirror_gateways(page, product_url, store_name, brand, title)
                     if gw_offers:
-                        print(f"    🔓 [{store_name}] 403 обойдён через зеркальный шлюз для {product_url}: найдено {len(gw_offers)} объёмов!")
+                        print(f"    🔓 [{store_name}] 403 обойдён через поисковый индекс для {product_url}: найдено {len(gw_offers)} объёмов!")
                         return STATUS_FOUND, gw_offers, gw_pyr, []
-                print(f"    🛡️ [{store_name}] Антибот/403 на {product_url} (preview='{body_snip[:90]}')")
-                saw_antibot_challenge = True
+                    break
                 continue
             if not _is_new_store_page_match(brand, title, h1_text, doc_title, page.url, target_conc=target_conc):
                 print(f"    ℹ️ [{store_name}] Пропуск URL {product_url} (H1='{h1_text[:45]}', title='{doc_title[:45]}', preview='{body_snip[:70]}')")
@@ -3666,7 +3685,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v48.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v49.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
