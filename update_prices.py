@@ -1811,6 +1811,40 @@ def build_direct_store_product_urls(store_key: str, base_domain: str, brand: str
     return urls
 
 
+async def goto_and_pass_js_challenge(page, url: str, timeout_ms: int = 20000):
+    """
+    Открывает страницу и, если сайт показывает 5-секундную JS-заставку
+    («Сейчас будет выполнена проверка вашего браузера», «DDoS-Guard», «Подождите, идет проверка»),
+    терпеливо ждёт до 10 секунд, пока JS-челлендж сам перенаправит на настоящую карточку товара!
+    """
+    resp = await page.goto(url, timeout=timeout_ms, wait_until="domcontentloaded")
+    for attempt in range(10):
+        try:
+            state = await page.evaluate(
+                """() => {
+                    const h1 = document.querySelector('h1') ? (document.querySelector('h1').innerText || '').trim() : '';
+                    const title = (document.title || '').trim();
+                    const body = (document.body ? document.body.innerText : '').slice(0, 600).toLowerCase();
+                    const isChallenge = (
+                        h1.toLowerCase().includes('проверка вашего') ||
+                        h1.toLowerCase().includes('checking your browser') ||
+                        title.toLowerCase().includes('проверка') ||
+                        title.toLowerCase().includes('ddos-guard') ||
+                        title.toLowerCase().includes('just a moment') ||
+                        body.includes('сейчас будет выполнена проверка вашего браузера') ||
+                        body.includes('ddos-guard')
+                    );
+                    return { isChallenge, h1, title, status: document.readyState };
+                }"""
+            )
+            if not state.get("isChallenge"):
+                break
+            await page.wait_for_timeout(1200)
+        except Exception:
+            await page.wait_for_timeout(1000)
+    return resp
+
+
 async def get_or_load_store_brand_cards(page, store_key: str, base_domain: str, brand: str) -> list[dict]:
     b_low = strip_accents(brand).lower().strip()
     cache_key = f"{store_key}:{b_low}"
@@ -1835,7 +1869,7 @@ async def get_or_load_store_brand_cards(page, store_key: str, base_domain: str, 
             for brand_prefix in brand_prefixes:
                 b_url = f"{base_domain}{brand_prefix}{slug}/"
                 try:
-                    resp = await page.goto(b_url, timeout=16000, wait_until="domcontentloaded")
+                    resp = await goto_and_pass_js_challenge(page, b_url, timeout_ms=18000)
                     if not resp or resp.status >= 400:
                         continue
                     await page.wait_for_timeout(800)
@@ -1896,7 +1930,10 @@ async def get_or_load_store_brand_cards(page, store_key: str, base_domain: str, 
 
 def _is_new_store_page_match(brand: str, title: str, h1_text: str, page_title: str, page_url: str, target_conc: str | None = None) -> bool:
     combined_header = f"{h1_text or ''} {page_title or ''}".strip()
-    if not combined_header or "404" in (h1_text or "") or "страница не найдена" in combined_header.lower():
+    low_h = combined_header.lower()
+    if not combined_header or "404" in (h1_text or "") or "страница не найдена" in low_h:
+        return False
+    if "проверка вашего" in low_h or "checking your browser" in low_h or "ddos-guard" in low_h:
         return False
     latin_header = (page_title or "").split(" - ")[0].split(" — ")[0].strip()
     raw_h1 = f"{brand} {h1_text or ''} {latin_header}".strip()
@@ -1940,7 +1977,7 @@ async def _collect_new_store_candidate_urls(page, store_cfg: dict, brand: str, t
         if len(candidate_urls) >= 5:
             break
         try:
-            await page.goto(s_url, timeout=16000, wait_until="domcontentloaded")
+            await goto_and_pass_js_challenge(page, s_url, timeout_ms=18000)
             await page.wait_for_timeout(1000)
         except Exception:
             continue
@@ -2448,10 +2485,11 @@ async def parse_aromabutik_or_orental(
         for product_url, _ in candidate_urls[:6]:
             try:
                 if page.url.split("?")[0] != product_url.split("?")[0]:
-                    resp = await page.goto(product_url, timeout=18000, wait_until="domcontentloaded")
+                    resp = await goto_and_pass_js_challenge(page, product_url, timeout_ms=20000)
+                    # НЕ отбрасываем resp.status == 403 или 503, так как DDoS-Guard отдаёт 403 на время JS-проверки, а потом открывает страницу!
                     if resp and resp.status in (404, 410):
                         continue
-                    await page.wait_for_timeout(1200)
+                    await page.wait_for_timeout(900)
             except Exception:
                 continue
 
@@ -2473,6 +2511,7 @@ async def parse_aromabutik_or_orental(
             h1_text = page_validation.get("h1") or ""
             doc_title = page_validation.get("title") or ""
             if not _is_new_store_page_match(brand, title, h1_text, doc_title, page.url, target_conc=target_conc):
+                print(f"    ℹ️ [{store_name}] Пропуск URL {product_url} (H1='{h1_text[:45]}', title='{doc_title[:45]}')")
                 continue
 
             html_content = await page.content()
@@ -3360,7 +3399,7 @@ def parse_playwright_proxy(raw_proxy: str | None) -> dict | None:
 
     cfg = {
         "server": f"http://{host_port}",
-        "bypass": "randewoo.ru,*.randewoo.ru,*.supabase.co",
+        "bypass": "randewoo.ru,*.randewoo.ru,aroma-butik.ru,*.aroma-butik.ru,allureparfum.ru,*.allureparfum.ru,*.supabase.co",
     }
     if username and password:
         cfg["username"] = username
