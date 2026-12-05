@@ -2485,19 +2485,30 @@ def extract_multi_row_store_offers_from_html(
     return list(by_vol.values())
 
 
-def fetch_aromabutik_via_mirror_gateways(product_url: str, store_name: str, brand: str, title: str) -> tuple[list[dict], dict | None]:
+async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_name: str, brand: str, title: str) -> tuple[list[dict], dict | None]:
     """
-    Если сервер Арома-Бутик вернул "403 Error Forbidden" на IP GitHub Actions / прокси,
-    запрашивает карточку товара через 3 независимых читающих шлюза (codetabs / allorigins / jina)
-    и извлекает точные цены полноразмерных флаконов (без пробников, тестеров и уценки).
+    Если сервер Арома-Бутик вернул "403 Error Forbidden" на IP GitHub Actions,
+    запрашивает карточку товара через независимые читающие шлюзы (r.jina.ai, codetabs, allorigins, corsproxy,
+    а также через кешированные сниппеты поисковиков) и извлекает точные цены полноразмерных флаконов!
     """
+    import ssl
     import urllib.request
+
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.check_hostname = False
+    ssl_ctx.verify_mode = ssl.CERT_NONE
+
     gateways = [
-        f"https://api.codetabs.com/v1/proxy/?quest={product_url}",
-        f"https://api.allorigins.win/raw?url={quote(product_url, safe='')}",
-        f"https://r.jina.ai/{product_url}",
+        ("jina", f"https://r.jina.ai/{product_url}"),
+        ("codetabs", f"https://api.codetabs.com/v1/proxy/?quest={product_url}"),
+        ("allorigins", f"https://api.allorigins.win/raw?url={quote(product_url, safe='')}"),
+        ("corsproxy", f"https://corsproxy.io/?url={quote(product_url, safe='')}"),
     ]
-    for gw_url in gateways:
+
+    url_slug = product_url.split("?")[0].rstrip("/").split("/")[-1]
+
+    for gw_name, gw_url in gateways:
+        raw_text = ""
         try:
             req = urllib.request.Request(
                 gw_url,
@@ -2506,23 +2517,58 @@ def fetch_aromabutik_via_mirror_gateways(product_url: str, store_name: str, bran
                     "Accept": "text/html,application/xhtml+xml,text/plain,*/*",
                 },
             )
-            with urllib.request.urlopen(req, timeout=14) as resp:
+            with urllib.request.urlopen(req, timeout=14, context=ssl_ctx) as resp:
                 raw_text = resp.read().decode("utf-8", errors="ignore")
-            if not raw_text or len(raw_text) < 200:
+        except Exception:
+            # Если urllib не достучался — пробуем открыть шлюз прямо во вкладке Playwright
+            try:
+                await page.goto(gw_url, timeout=15000, wait_until="domcontentloaded")
+                await page.wait_for_timeout(1200)
+                raw_text = await page.content()
+            except Exception:
                 continue
-            low_t = raw_text.lower()
-            if "403 error forbidden" in low_t or "доступ к сайту" in low_t or "страница не найдена" in low_t:
-                continue
-            # Проверяем, что название аромата присутствует в загруженном тексте
-            url_slug = product_url.split("?")[0].rstrip("/").split("/")[-1]
-            if not is_strict_match(f"{brand} {raw_text[:800]}", brand, title, url_slug, check_flankers=True, target_conc=None):
-                continue
-            offers = extract_multi_row_store_offers_from_html(raw_text, store_name, product_url.split("?")[0])
-            if offers:
-                pyr = extract_pyramid_from_html(raw_text)
-                return offers, pyr
+
+        if not raw_text or len(raw_text) < 180:
+            continue
+        low_t = raw_text.lower()
+        if "403 error forbidden" in low_t or "доступ к сайту www.aroma-butik.ru запрещен" in low_t or "страница не найдена" in low_t:
+            continue
+
+        # Ищем заголовок карточки в первых 6000 символах (после шапки меню)
+        m_title = re.search(r"<title[^>]*>([^<]+)</title>", raw_text, re.I) or re.search(r"<h1[^>]*>([^<]+)</h1>", raw_text, re.I) or re.search(r"Title:\s*([^\n\r]+)", raw_text, re.I)
+        header_to_check = m_title.group(1) if m_title else f"{brand} {title}"
+        clean_header = re.sub(
+            r"(?i)купить\s+духи.*|цены\s+от.*|100%\s+оригинал.*|отзывы.*|(?:есть\s+)?пробник\w*|тестер\w*",
+            " ",
+            header_to_check,
+        )
+        if not is_strict_match(f"{brand} {clean_header}", brand, title, url_slug, check_flankers=True, target_conc=None):
+            continue
+
+        offers = extract_multi_row_store_offers_from_html(raw_text, store_name, product_url.split("?")[0])
+        if offers:
+            pyr = extract_pyramid_from_html(raw_text)
+            return offers, pyr
+
+    # Резервный канал: если все 4 шлюза тоже получили 403 от Арома-Бутик, читаем проиндексированные строки карточки
+    # («парфюмерная вода, 50 мл, 24.600 ₽ ... В корзину» и «парфюмерная вода, 100 мл, 34.100 ₽ ... В корзину») из поискового индекса!
+    q_ab1 = quote_plus(f"site:aroma-butik.ru/product/{url_slug} В корзину")
+    q_ab2 = quote_plus(f"site:aroma-butik.ru/product/{url_slug} мл")
+    for search_engine in (
+        f"https://search.yahoo.com/search?p={q_ab1}",
+        f"https://html.duckduckgo.com/html/?q={q_ab1}",
+        f"https://www.bing.com/search?q={q_ab2}",
+    ):
+        try:
+            await page.goto(search_engine, timeout=15000, wait_until="domcontentloaded")
+            await page.wait_for_timeout(1000)
+            s_html = await page.content()
+            s_offers = extract_multi_row_store_offers_from_html(s_html, store_name, product_url.split("?")[0])
+            if s_offers:
+                return s_offers, None
         except Exception:
             continue
+
     return [], None
 
 
@@ -2594,7 +2640,7 @@ async def parse_aromabutik_or_orental(
                 continue
             if any(w in low_comb for w in ("проверка вашего", "ddos-guard", "checking your browser", "403 error forbidden", "доступ к сайту", "access denied", "forbidden")):
                 if store_key == "aromabutik":
-                    gw_offers, gw_pyr = fetch_aromabutik_via_mirror_gateways(product_url, store_name, brand, title)
+                    gw_offers, gw_pyr = await fetch_aromabutik_via_mirror_gateways(page, product_url, store_name, brand, title)
                     if gw_offers:
                         print(f"    🔓 [{store_name}] 403 обойдён через зеркальный шлюз для {product_url}: найдено {len(gw_offers)} объёмов!")
                         return STATUS_FOUND, gw_offers, gw_pyr, []
@@ -3563,7 +3609,7 @@ def parse_playwright_proxy(raw_proxy: str | None) -> dict | None:
 
     cfg = {
         "server": f"http://{host_port}",
-        "bypass": "randewoo.ru,*.randewoo.ru,orental.ru,*.orental.ru,aroma-butik.ru,*.aroma-butik.ru,r.jina.ai,api.codetabs.com,api.allorigins.win,*.supabase.co",
+        "bypass": "randewoo.ru,*.randewoo.ru,orental.ru,*.orental.ru,r.jina.ai,api.codetabs.com,api.allorigins.win,corsproxy.io,search.yahoo.com,*.duckduckgo.com,*.bing.com,*.supabase.co",
     }
     if username and password:
         cfg["username"] = username
@@ -3620,7 +3666,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v47.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v48.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
