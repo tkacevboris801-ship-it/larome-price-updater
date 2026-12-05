@@ -2558,17 +2558,17 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
         sp_text = sp_soup.get_text(" ", strip=True)
         found_map: dict[str, dict] = {}
 
-        # Паттерн 1: точная строка таблицы Арома-Бутик из сниппета:
-        # "парфюмерная вода, 50 мл, 24.600 ₽" или "парфюмерная вода, 100 мл, парфюмерная вода, 100 мл, 34.100 ₽"
+        # Паттерн 1: любая строка таблицы Арома-Бутик из сниппета ("50 мл, 24.600 ₽", "50 мл, парфюмерная вода, 50 мл, 24.600 ₽", "100 мл ... 34.100 ₽")
         for m_row in re.finditer(
-            r"(?i)(?:парфюмерная\s+вода|туалетная\s+вода|духи|одеколон|экстракт)\s*,\s*(\d{1,3}(?:[.,]\d)?)\s*мл\b([^;\n₽]{0,65}?)\b(\d{1,3}[.\s  ]\d{3}|\d{4,6})\s*(?:₽|руб\.?|р\.)",
+            r"(?i)\b(\d{1,3}(?:[.,]\d)?)\s*мл\b([^;\n₽]{0,75}?)\b(\d{1,3}[.\s\xa0\u202f]\d{3}|\d{4,6})\s*(?:₽|руб\.?|р\.)",
             sp_text,
         ):
             v_fl = float(m_row.group(1).replace(",", "."))
+            prefix_ctx = sp_text[max(0, m_row.start() - 28) : m_row.start()].lower()
             middle = m_row.group(2).lower()
             if v_fl < 15.0:
                 continue
-            if any(bw in middle for bw in ("тестер", "tester", "пробник", "уценка", "отливант", "сэмпл", "спрей")):
+            if any(bw in middle or bw in prefix_ctx for bw in ("тестер", "tester", "пробник", "уценка", "отливант", "сэмпл", "спрей")):
                 continue
             p_clean = int(re.sub(r"\D", "", m_row.group(3)))
             if 1500 <= p_clean <= 180000 and (v_fl < 30.0 or (p_clean / v_fl) >= 22.0):
@@ -2608,22 +2608,26 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
         quote_plus(f'site:aroma-butik.ru/product/ "{clean_b_t}" "мл"'),
     ]
 
+    from urllib.parse import unquote as _unq
     collected_by_vol: dict[str, dict] = {}
-    for vq in volume_queries:
-        for engine_tpl in (
-            f"https://www.google.com/search?q={vq}&hl=ru",
-            f"https://search.yahoo.com/search?p={vq}",
-            f"https://www.bing.com/search?q={vq}",
-            f"https://html.duckduckgo.com/html/?q={vq}",
+    for vq in volume_queries[:3]:
+        for eng_name, engine_tpl in (
+            ("yahoo", f"https://search.yahoo.com/search?p={vq}"),
+            ("ddg", f"https://html.duckduckgo.com/html/?q={vq}"),
+            ("bing", f"https://www.bing.com/search?q={vq}"),
+            ("yandex", f"https://ya.ru/search/?text={vq}"),
+            ("google", f"https://www.google.com/search?q={vq}&hl=ru"),
         ):
             try:
                 await page.goto(engine_tpl, timeout=14000, wait_until="domcontentloaded")
-                await page.wait_for_timeout(800)
+                await page.wait_for_timeout(900)
                 s_html = await page.content()
-                if url_slug.lower() not in s_html.lower() and "aroma-butik.ru/product/" not in s_html.lower():
+                decoded_html = _unq(s_html).lower()
+                if url_slug.lower() not in decoded_html and "aroma-butik.ru" not in decoded_html:
                     continue
                 s_offers = _parse_ab_snippets(s_html, product_url.split("?")[0])
                 if s_offers:
+                    print(f"    🔎 [{store_name}] Поисковик {eng_name} отдал: {[o['volume'] + '=' + str(o['price']) for o in s_offers]}")
                     for off in s_offers:
                         v_k = off["volume"]
                         if v_k not in collected_by_vol or off["price"] < collected_by_vol[v_k]["price"]:
@@ -3733,7 +3737,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v50.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v51.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
