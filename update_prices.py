@@ -2535,26 +2535,28 @@ async def parse_aromabutik_or_orental(
                     pass
 
             page_validation = await page.evaluate(
-                """() => {
+                r"""() => {
                     const h1s = Array.from(document.querySelectorAll('h1, [class*="product-title"], [class*="goods-title"]'))
                         .map(el => (el.innerText || '').trim())
                         .filter(t => t.length > 1);
-                    return { h1: h1s.join(' '), title: document.title || '', bodyLen: (document.body ? document.body.innerText.length : 0) };
+                    const bTxt = document.body ? (document.body.innerText || '').replace(/\s+/g, ' ').trim() : '';
+                    return { h1: h1s.join(' '), title: document.title || '', bodyLen: bTxt.length, bodyPreview: bTxt.slice(0, 180) };
                 }"""
             )
             h1_text = page_validation.get("h1") or ""
             doc_title = page_validation.get("title") or ""
-            low_comb = f"{h1_text} {doc_title}".lower()
-            if not h1_text and not doc_title:
-                print(f"    🛡️ [{store_name}] Пустой ответ прокси на {product_url} (HTTP status={st_code}, bodyLen={page_validation.get('bodyLen', 0)})")
+            body_snip = (page_validation.get("bodyPreview") or "").lower()
+            low_comb = f"{h1_text} {doc_title} {body_snip}".lower()
+            if not h1_text and not doc_title and len(body_snip) < 30:
+                print(f"    🛡️ [{store_name}] Пустой ответ на {product_url} (HTTP status={st_code}, bodyLen={page_validation.get('bodyLen', 0)})")
                 saw_antibot_challenge = True
                 continue
-            if "проверка вашего" in low_comb or "ddos-guard" in low_comb or "checking your browser" in low_comb:
-                print(f"    🛡️ [{store_name}] Антибот-заставка не пропустила прокси на {product_url} (H1='{h1_text[:45]}')")
+            if any(w in low_comb for w in ("проверка вашего", "ddos-guard", "checking your browser", "403 error forbidden", "доступ к сайту", "access denied", "forbidden")):
+                print(f"    🛡️ [{store_name}] Антибот/403 на {product_url} (preview='{body_snip[:90]}')")
                 saw_antibot_challenge = True
                 continue
             if not _is_new_store_page_match(brand, title, h1_text, doc_title, page.url, target_conc=target_conc):
-                print(f"    ℹ️ [{store_name}] Пропуск URL {product_url} (H1='{h1_text[:45]}', title='{doc_title[:45]}')")
+                print(f"    ℹ️ [{store_name}] Пропуск URL {product_url} (H1='{h1_text[:45]}', title='{doc_title[:45]}', preview='{body_snip[:70]}')")
                 continue
 
             html_content = await page.content()
@@ -3514,7 +3516,7 @@ def parse_playwright_proxy(raw_proxy: str | None) -> dict | None:
 
     cfg = {
         "server": f"http://{host_port}",
-        "bypass": "randewoo.ru,*.randewoo.ru,*.supabase.co",
+        "bypass": "randewoo.ru,*.randewoo.ru,orental.ru,*.orental.ru,aroma-butik.ru,*.aroma-butik.ru,*.supabase.co",
     }
     if username and password:
         cfg["username"] = username
@@ -3571,7 +3573,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v45.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v46.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
