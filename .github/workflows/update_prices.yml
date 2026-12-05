@@ -46,7 +46,7 @@ jobs:
           RU_PROXY: ${{ secrets.RU_PROXY }}
         run: |
           echo "🎯 Быстрое точечное обновление по запросу: ${{ github.event.inputs.search_query }}"
-          python update_prices.py "${{ github.event.inputs.search_query }}" --workers 2 --headless
+          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python update_prices.py "${{ github.event.inputs.search_query }}" --workers 2
 
   update-prices-shard:
     if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.search_query == '' }}
@@ -81,4 +81,4 @@ jobs:
           BATCH="${{ github.event.inputs.batch_size || '450' }}"
           OFFSET=$(( ${{ matrix.shard }} * BATCH ))
           echo "🚀 Запуск шарда #${{ matrix.shard }}: offset=$OFFSET, batch=$BATCH"
-          python update_prices.py --offset "$OFFSET" --batch "$BATCH" --workers 4 --headless
+          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python update_prices.py --offset "$OFFSET" --batch "$BATCH" --workers 4
