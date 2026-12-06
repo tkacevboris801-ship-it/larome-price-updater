@@ -2612,9 +2612,45 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
     # достаём проиндексированные строки таблицы карточки из поискового индекса (Yahoo / DuckDuckGo / Bing / Yandex / Google)
     # специализированным парсером сниппетов Арома-Бутика!
     def _parse_ab_snippets(raw_search_html: str, target_u: str) -> list[dict]:
+        from urllib.parse import unquote as _unq_url
         sp_soup = BeautifulSoup(raw_search_html, "html.parser")
-        sp_text = sp_soup.get_text(" ", strip=True)
         found_map: dict[str, dict] = {}
+        slug_lower = url_slug.lower()
+
+        # ЖЁСТКАЯ ИЗОЛЯЦИЯ КАРТОЧЕК ПОИСКОВОЙ ВЫДАЧИ:
+        # Берём ТОЛЬКО те блоки результата поиска (div.algo, div.ddg, li.b_algo, div.g, li.serp-item),
+        # внутри которых есть точная ссылка на `aroma-butik.ru/product/<url_slug>`!
+        # Это гарантирует, что если в запросе был оператор OR или поисковик подмешал чужие карточки
+        # (например, с 75 мл за 4 300 ₽), они НИКОГДА не попадут в парсер!
+        matching_blocks_text: list[str] = []
+        seen_blocks = set()
+        for a_tag in sp_soup.select("a[href]"):
+            href_decoded = _unq_url(a_tag.get("href") or "").lower()
+            if f"/product/{slug_lower}" not in href_decoded:
+                continue
+            container = a_tag
+            for _ in range(6):
+                parent = container.parent
+                if not parent or parent.name in ("body", "html", "[document]"):
+                    break
+                p_txt = parent.get_text(" ", strip=True)
+                if len(p_txt) > 1400:
+                    break
+                container = parent
+                if len(p_txt) >= 140:
+                    break
+            b_txt = container.get_text(" ", strip=True)
+            if b_txt and b_txt not in seen_blocks:
+                seen_blocks.add(b_txt)
+                matching_blocks_text.append(b_txt)
+
+        if not matching_blocks_text:
+            raw_dec = _unq_url(raw_search_html).lower()
+            if f"/product/{slug_lower}" not in raw_dec:
+                return []
+            matching_blocks_text = [sp_soup.get_text(" ", strip=True)]
+
+        sp_text = " ; ".join(matching_blocks_text)
 
         # 1. Вырезаем из текста все карусели «Похожие товары» / «Другие товары бренда» на Арома-Бутик,
         #    которые всегда маркируются словами «Выбрать (N)» и «Смотреть все товары» (именно там была чужая цена 47.830 ₽)!
@@ -2676,7 +2712,6 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
 
         # 2Б. Прямой поиск фирменного шаблона строки таблицы Арома-Бутик (где тип и объём дублируются через запятую:
         #     "парфюмерная вода, 50 мл, парфюмерная вода, 50 мл, 24.600 ₽" или "парфюмерная вода, 50 мл, -10% 3.690 ₽, 3.321 ₽")
-        #     Срабатывает даже если поисковик обрезал сниппет многоточием "..." сразу после "24.600 ₽" до слова "+984 бонуса"!
         for m_table in re.finditer(
             r"(?i)(?:парфюмерная\s+вода|туалетная\s+вода|духи|одеколон|экстракт)\s*,\s*(\d{1,3}(?:[.,]\d)?)\s*мл\s*,\s*([^;\n₽]{0,55}?)\b(\d{1,3}[.\s\xa0\u202f]\d{3}|\d{4,6})\s*(?:₽|руб\.?|р\.)(?:\s*,\s*(\d{1,3}[.\s\xa0\u202f]\d{3}|\d{4,6})\s*(?:₽|руб\.?|р\.))?(?!\s*Смотреть\s+все)",
             sp_clean,
@@ -2709,23 +2744,24 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
 
         return list(found_map.values())
 
-    # Запросы специально нацелены на "парфюмерная вода, 50 мл, 2" / "50 мл, парфюмерная",
-    # чтобы поисковик выводил в сниппет именно строку оригинала (24.600 ₽), а не обрезал сниппет после строки "50 мл тестер"!
+    # БЕЗ ОПЕРАТОРОВ OR (чтобы поисковик не подмешивал другие товары Арома-Бутика!)
+    # Используем точные запросы:
+    # 1) "50 мл, " — ловит именно оригинал "парфюмерная вода, 50 мл, 24.600 ₽" (с запятой после 50 мл, пропуская "50 мл тестер"!)
+    # 2) "100 мл" "В корзину" — проверенный запрос, который стабильно отдаёт "100 мл, 34.100 ₽"
+    # 3) "50 мл" "В корзину" — резервный запрос для 50 мл
     volume_queries = [
-        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "50 мл, парфюмерная" OR "50 мл, туалетная" OR "50 мл, духи"'),
-        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "50 мл" "бонус"'),
-        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "100 мл, парфюмерная" OR "100 мл, туалетная" OR "100 мл, духи"'),
+        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "50 мл," "В корзину"'),
         quote_plus(f'site:aroma-butik.ru/product/{url_slug} "100 мл" "В корзину"'),
-        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "30 мл" OR "75 мл" "В корзину"'),
+        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "50 мл" "В корзину"'),
+        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "30 мл," "В корзину"'),
     ]
 
     from urllib.parse import unquote as _unq
     collected_by_vol: dict[str, dict] = {}
     for q_idx, vq in enumerate(volume_queries):
-        # Если для 50 мл уже нашли в первом прицельном запросе — пропускаем резервный второй запрос по 50 мл
-        if q_idx == 1 and "50 мл" in collected_by_vol:
+        if q_idx == 2 and "50 мл" in collected_by_vol:
             continue
-        if q_idx == 3 and "100 мл" in collected_by_vol:
+        if q_idx == 3 and ("50 мл" in collected_by_vol or "100 мл" in collected_by_vol):
             continue
         for eng_name, engine_tpl in (
             ("yahoo", f"https://search.yahoo.com/search?p={vq}"),
@@ -2739,7 +2775,7 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
                 await page.wait_for_timeout(850)
                 s_html = await page.content()
                 decoded_html = _unq(s_html).lower()
-                if url_slug.lower() not in decoded_html and "aroma-butik.ru" not in decoded_html:
+                if f"/product/{url_slug.lower()}" not in decoded_html:
                     continue
                 s_offers = _parse_ab_snippets(s_html, product_url.split("?")[0])
                 if s_offers:
@@ -3858,7 +3894,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v54.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v55.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
