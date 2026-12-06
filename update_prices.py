@@ -2551,8 +2551,8 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
             return offers, pyr
 
     # Резервный канал: если Арома-Бутик заблокировал IP по гео-фильтру (403 Error Forbidden),
-    # достаём проиндексированные строки таблицы карточки из поискового индекса (Google / Yahoo / Bing / DuckDuckGo)
-    # специализированным парсером сниппетов Арома-Бутика (который не удаляет <div class="item"> поисковой выдачи)!
+    # достаём проиндексированные строки таблицы карточки из поискового индекса (Yahoo / DuckDuckGo / Bing / Yandex / Google)
+    # специализированным парсером сниппетов Арома-Бутика!
     def _parse_ab_snippets(raw_search_html: str, target_u: str) -> list[dict]:
         sp_soup = BeautifulSoup(raw_search_html, "html.parser")
         sp_text = sp_soup.get_text(" ", strip=True)
@@ -2561,27 +2561,50 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
         # 1. Вырезаем из текста все карусели «Похожие товары» / «Другие товары бренда» на Арома-Бутик,
         #    которые всегда маркируются словами «Выбрать (N)» и «Смотреть все товары» (именно там была чужая цена 47.830 ₽)!
         sp_clean = re.sub(
-            r"(?i)(?:Похожие\s+товары|Другие\s+товары\s+бренда|Вы\s+недавно\s+смотрели|Выбрать\s*\(\d+\)).*?(?=Код\s+товара|В\s+корзину|$)",
+            r"(?i)(?:Похожие\s+товары|Другие\s+товары\s+бренда|Вы\s+недавно\s+смотрели|Выбрать\s*\(\d+\)).*?(?=Код\s+товара|$)",
             " ",
             sp_text,
         )
 
-        # 2. Строки ОСНОВНОГО товара на Арома-Бутик всегда имеют формат:
-        #    "<объём> мл, <цена> ₽. +<бонусы> бонусов. В корзину"
-        #    (а у карточек из «Похожих товаров» НИКОГДА нет "+N бонусов" и "В корзину", у них написано "Смотреть все товары"!)
-        for m_row in re.finditer(
-            r"(?i)\b(\d{1,3}(?:[.,]\d)?)\s*мл\b([^;\n₽]{0,65}?)\b(\d{1,3}[.\s\xa0\u202f]\d{3}|\d{4,6})\s*(?:₽|руб\.?|р\.)\s*\.?\s*(?:\+\s*\d+\s*бонус|В\s+корзину)",
-            sp_clean,
-        ):
-            v_fl = float(m_row.group(1).replace(",", "."))
-            prefix_ctx = sp_clean[max(0, m_row.start() - 32) : m_row.start()].lower()
-            middle = m_row.group(2).lower()
+        ab_bad_words = (
+            "тестер", "tester", "пробник", "уценка", "отливант", "распив",
+            "сэмпл", "семпл", "sample", "миниатюра", "сменный", "рефил",
+            "спрей", "лосьон", "гель", "крем", "дезодорант", "мыло",
+            "набор", "аромабокс", "выбрать", "смотреть все",
+        )
+
+        # 2. Каждая строка ОСНОВНОЙ таблицы Арома-Бутик заканчивается маркером "+<число> бонус(а/ов)".
+        #    Разбиваем сниппет строго по границам предыдущего "В корзину" / "+... бонус" / "...",
+        #    чтобы повторение объёма в строке ("Tom Ford Noir De Noir парфюмерная вода, 50 мл, парфюмерная вода, 50 мл, 24.600 ₽. +984 бонуса. В корзину")
+        #    корректно считывало ПОСЛЕДНИЙ "<число> мл" перед ценой и минимальную цену со скидкой ("-10% 3.690 ₽, 3.321 ₽")!
+        for m_bonus in re.finditer(r"(?i)\+\s*\d+\s*бонус\w*", sp_clean):
+            end_pos = m_bonus.start()
+            start_pos = max(0, end_pos - 240)
+            row_chunk = sp_clean[start_pos:end_pos]
+            row_chunk = re.split(r"(?i)(?:в\s+корзину|\+\s*\d+\s*бонус\w*|\.{2,}|…|;)", row_chunk)[-1]
+
+            vol_matches = list(re.finditer(r"(?i)\b(\d{1,3}(?:[.,]\d)?)\s*мл\b", row_chunk))
+            if not vol_matches:
+                continue
+            last_v = vol_matches[-1]
+            v_fl = float(last_v.group(1).replace(",", "."))
             if v_fl < 15.0:
                 continue
-            if any(bw in middle or bw in prefix_ctx for bw in ("тестер", "tester", "пробник", "уценка", "отливант", "сэмпл", "спрей", "выбрать")):
+
+            # Проверяем стоп-слова от первого упоминания этого же объёма в строке (или за 35 символов до него) до цены
+            first_v_pos = next((vm.start() for vm in vol_matches if vm.group(1) == last_v.group(1)), last_v.start())
+            row_ctx = row_chunk[max(0, first_v_pos - 35):].lower()
+            if any(bw in row_ctx for bw in ab_bad_words):
                 continue
-            p_clean = int(re.sub(r"\D", "", m_row.group(3)))
-            if 1500 <= p_clean <= 180000 and (v_fl < 30.0 or (p_clean / v_fl) >= 22.0):
+
+            price_zone = row_chunk[last_v.end():]
+            prices = [
+                int(re.sub(r"\D", "", pm.group(1)))
+                for pm in re.finditer(r"\b(\d{1,3}[.\s\xa0\u202f]\d{3}|\d{4,6})\s*(?:₽|руб\.?|р\.)", price_zone, re.I)
+            ]
+            valid_p = [p for p in prices if 1500 <= p <= 180000 and (v_fl < 30.0 or (p / v_fl) >= 22.0)]
+            if valid_p:
+                p_clean = min(valid_p)
                 v_label = format_vol(v_fl)
                 if v_label and (v_label not in found_map or p_clean < found_map[v_label]["price"]):
                     found_map[v_label] = {
@@ -2610,16 +2633,16 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
 
         return list(found_map.values())
 
-    clean_b_t = f"{brand} {title}".strip()
     volume_queries = [
         quote_plus(f'site:aroma-butik.ru/product/{url_slug} "50 мл" "В корзину"'),
         quote_plus(f'site:aroma-butik.ru/product/{url_slug} "100 мл" "В корзину"'),
+        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "30 мл" OR "75 мл" "В корзину"'),
         quote_plus(f'site:aroma-butik.ru/product/{url_slug} "бонус"'),
     ]
 
     from urllib.parse import unquote as _unq
     collected_by_vol: dict[str, dict] = {}
-    for vq in volume_queries[:3]:
+    for vq in volume_queries:
         for eng_name, engine_tpl in (
             ("yahoo", f"https://search.yahoo.com/search?p={vq}"),
             ("ddg", f"https://html.duckduckgo.com/html/?q={vq}"),
@@ -3746,7 +3769,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v52.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v53.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
