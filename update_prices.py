@@ -2546,104 +2546,43 @@ def extract_multi_row_store_offers_from_html(
 async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_name: str, brand: str, title: str) -> tuple[list[dict], dict | None]:
     """
     Если сервер Арома-Бутик вернул "403 Error Forbidden" на IP GitHub Actions,
-    запрашивает карточку товара через независимые читающие шлюзы (r.jina.ai, codetabs, allorigins, corsproxy,
-    а также через кешированные сниппеты поисковиков) и извлекает точные цены полноразмерных флаконов!
+    мгновенно запрашивает проиндексированные строки таблицы карточки через прямые HTTP-запросы (urllib без прокси)
+    и Playwright к поисковым движкам (Yahoo, DuckDuckGo Lite, Bing, Google) и извлекает точные цены полноразмерных флаконов!
     """
     import ssl
     import urllib.request
+    from urllib.parse import unquote as _unq
 
     ssl_ctx = ssl.create_default_context()
     ssl_ctx.check_hostname = False
     ssl_ctx.verify_mode = ssl.CERT_NONE
 
-    gateways = [
-        ("jina", f"https://r.jina.ai/{product_url}"),
-        ("codetabs", f"https://api.codetabs.com/v1/proxy/?quest={product_url}"),
-        ("allorigins", f"https://api.allorigins.win/raw?url={quote(product_url, safe='')}"),
-        ("corsproxy", f"https://corsproxy.io/?url={quote(product_url, safe='')}"),
-    ]
-
     url_slug = product_url.split("?")[0].rstrip("/").split("/")[-1]
+    slug_lower = url_slug.lower()
 
-    for gw_name, gw_url in gateways:
-        raw_text = ""
-        try:
-            req = urllib.request.Request(
-                gw_url,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                    "Accept": "text/html,application/xhtml+xml,text/plain,*/*",
-                },
-            )
-            with urllib.request.urlopen(req, timeout=14, context=ssl_ctx) as resp:
-                raw_text = resp.read().decode("utf-8", errors="ignore")
-        except Exception:
-            # Если urllib не достучался — пробуем открыть шлюз прямо во вкладке Playwright
-            try:
-                await page.goto(gw_url, timeout=15000, wait_until="domcontentloaded")
-                await page.wait_for_timeout(1200)
-                raw_text = await page.content()
-            except Exception:
-                continue
-
-        if not raw_text or len(raw_text) < 180:
-            continue
-        low_t = raw_text.lower()
-        if "403 error forbidden" in low_t or "доступ к сайту www.aroma-butik.ru запрещен" in low_t or "страница не найдена" in low_t:
-            continue
-
-        # Ищем заголовок карточки в первых 6000 символах (после шапки меню)
-        m_title = re.search(r"<title[^>]*>([^<]+)</title>", raw_text, re.I) or re.search(r"<h1[^>]*>([^<]+)</h1>", raw_text, re.I) or re.search(r"Title:\s*([^\n\r]+)", raw_text, re.I)
-        header_to_check = m_title.group(1) if m_title else f"{brand} {title}"
-        clean_header = re.sub(
-            r"(?i)купить\s+духи.*|цены\s+от.*|100%\s+оригинал.*|отзывы.*|(?:есть\s+)?пробник\w*|тестер\w*",
-            " ",
-            header_to_check,
-        )
-        if not is_strict_match(f"{brand} {clean_header}", brand, title, url_slug, check_flankers=True, target_conc=None):
-            continue
-
-        offers = extract_multi_row_store_offers_from_html(raw_text, store_name, product_url.split("?")[0])
-        if offers:
-            pyr = extract_pyramid_from_html(raw_text)
-            return offers, pyr
-
-    # Резервный канал: если Арома-Бутик заблокировал IP по гео-фильтру (403 Error Forbidden),
-    # достаём проиндексированные строки таблицы карточки из поискового индекса (Yahoo / DuckDuckGo / Bing / Yandex / Google)
-    # специализированным парсером сниппетов Арома-Бутика!
     def _parse_ab_snippets(raw_search_html: str, target_u: str) -> list[dict]:
-        from urllib.parse import unquote as _unq_url
         sp_soup = BeautifulSoup(raw_search_html, "html.parser")
         found_map: dict[str, dict] = {}
-        slug_lower = url_slug.lower()
 
-        # ВАЖНО: в Yahoo и Bing ссылки <a href="..."> обёрнуты в редирект (r.search.yahoo.com / bing.com/ck/a),
-        # где URL закодирован в Base64 или не содержит прямого "/product/<slug>", тогда как текстовый breadcrumb
-        # внутри карточки результата содержит "aroma-butik.ru › product › <slug>" или сам "<slug>"!
-        # Поэтому проверяем блоки результата как по href, так и по наличию slug_lower в тексте/HTML блока,
-        # и отсекаем только блоки, которые явно ссылаются на ДРУГОЙ "/product/<чужой_slug>"!
-        other_product_re = re.compile(r"aroma-butik\.ru/product/([a-z0-9_-]+)", re.I)
+        # Отсекаем только те карточки поисковой выдачи, которые явно ведут на ДРУГОЙ товар aroma-butik.ru/product/<чужой_slug>
+        other_product_re = re.compile(r"aroma-butik\.ru(?:/|\s*[›»>]\s*)product(?:/|\s*[›»>]\s*)([a-z0-9_-]+)", re.I)
 
         candidate_blocks: list[str] = []
         seen_blocks = set()
-        for blk in sp_soup.select("div.algo, div.ddg, div.result, div.results_links, li.b_algo, div.g, li.serp-item, div[data-hveid]"):
-            blk_html_dec = _unq_url(str(blk)).lower()
+        for blk in sp_soup.select("div.algo, div.ddg, div.result, div.results_links, li.b_algo, div.g, li.serp-item, tr"):
+            blk_html_dec = _unq(str(blk)).lower()
             blk_txt = blk.get_text(" ", strip=True)
-            if not blk_txt or len(blk_txt) < 40:
+            if not blk_txt or len(blk_txt) < 35 or len(blk_txt) > 2500:
                 continue
-            # Если в блоке явно указан URL другого товара aroma-butik.ru/product/<other>, и нет нашего slug_lower — пропускаем!
             found_slugs = [m.group(1).lower() for m in other_product_re.finditer(blk_html_dec)]
             if found_slugs and slug_lower not in found_slugs:
                 continue
-            if slug_lower in blk_html_dec or "aroma-butik" in blk_html_dec or "арома-бутик" in blk_txt.lower():
+            if slug_lower in blk_html_dec or "aroma-butik" in blk_html_dec or "арома-бутик" in blk_txt.lower() or "бонус" in blk_txt.lower():
                 if blk_txt not in seen_blocks:
                     seen_blocks.add(blk_txt)
                     candidate_blocks.append(blk_txt)
 
-        if candidate_blocks:
-            sp_text = " ; ".join(candidate_blocks)
-        else:
-            sp_text = sp_soup.get_text(" ", strip=True)
+        sp_text = " ; ".join(candidate_blocks) if candidate_blocks else sp_soup.get_text(" ", strip=True)
 
         # 1. Вырезаем из текста все карусели «Похожие товары» / «Другие товары бренда» на Арома-Бутик,
         #    которые всегда маркируются словами «Выбрать (N)» и «Смотреть все товары» (именно там была чужая цена 47.830 ₽)!
@@ -2674,8 +2613,7 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
                     "store_url": target_u,
                 }
 
-        # 2А. Прямой парсер из v52.0 (который гарантированно нашёл 100 мл = 34 100 ₽!),
-        #     но с проверкой стоп-слов ТОЛЬКО внутри текущей строки после последнего "В корзину" / "бонус"!
+        # 2А. Прямой парсер строк с "+N бонус" / "В корзину"
         for m_row in re.finditer(
             r"(?i)\b(\d{1,3}(?:[.,]\d)?)\s*мл\b([^;\n₽]{0,65}?)\b(\d{1,3}[.\s\xa0\u202f]\d{3}|\d{4,6})\s*(?:₽|руб\.?|р\.)\s*\.?\s*(?:\+\s*\d+\s*бонус|В\s+корзину)",
             sp_clean,
@@ -2684,10 +2622,8 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
             if v_fl < 15.0:
                 continue
             raw_prefix = sp_clean[max(0, m_row.start() - 45) : m_row.start()]
-            # Отрезаем хвост предыдущей строки, если там было "В корзину" или "бонус" или ";"
             clean_prefix = re.split(r"(?i)(?:в\s+корзину|бонус\w*|;|\.{2,}|…)", raw_prefix)[-1].lower()
             middle = m_row.group(2).lower()
-            # Если в middle повторяется тот же объём (например, ", парфюмерная вода, 50 мл, "), проверяем стоп-слова в clean_prefix и middle
             if any(bw in middle or bw in clean_prefix for bw in ab_bad_words):
                 continue
             p_clean = int(re.sub(r"\D", "", m_row.group(3)))
@@ -2695,7 +2631,6 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
 
         # 2Б. Прямой поиск фирменного шаблона строки таблицы Арома-Бутик (где тип и объём дублируются через запятую:
         #     "парфюмерная вода, 50 мл, парфюмерная вода, 50 мл, 24.600 ₽" или "парфюмерная вода, 50 мл, -10% 3.690 ₽, 3.321 ₽")
-        #     Срабатывает даже если поисковик обрезал сниппет многоточием "..." сразу после "24.600 ₽" до слова "+984 бонуса"!
         for m_table in re.finditer(
             r"(?i)(?:парфюмерная\s+вода|туалетная\s+вода|духи|одеколон|экстракт)\s*,\s*(\d{1,3}(?:[.,]\d)?)\s*мл\s*,\s*([^;\n₽]{0,55}?)\b(\d{1,3}[.\s\xa0\u202f]\d{3}|\d{4,6})\s*(?:₽|руб\.?|р\.)(?:\s*,\s*(\d{1,3}[.\s\xa0\u202f]\d{3}|\d{4,6})\s*(?:₽|руб\.?|р\.))?(?!\s*Смотреть\s+все)",
             sp_clean,
@@ -2728,46 +2663,65 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
 
         return list(found_map.values())
 
-    # БЕЗ ОПЕРАТОРОВ OR и без лишней пунктуации в кавычках (которые блокировали выдачу в v55.0):
-    # 1) "50 мл" "В корзину" (стандартный запрос, как в v52.0, но теперь цикл НЕ прерывается и проходит оба запроса!)
-    # 2) "100 мл" "В корзину" (проверенный запрос из v52.0, который стабильно отдал 100 мл = 34 100 ₽!)
-    # 3) "парфюмерная вода, 50 мл" (прицельный запрос на строку оригинала 50 мл без тестера!)
     volume_queries = [
         quote_plus(f'site:aroma-butik.ru/product/{url_slug} "100 мл" "В корзину"'),
+        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "50 мл, парфюмерная"'),
         quote_plus(f'site:aroma-butik.ru/product/{url_slug} "50 мл" "В корзину"'),
-        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "парфюмерная вода, 50 мл"'),
-        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "туалетная вода, 50 мл"'),
+        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "бонус"'),
     ]
 
-    from urllib.parse import unquote as _unq
+    def _direct_http_fetch(u: str) -> str:
+        req = urllib.request.Request(
+            u,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=8, context=ssl_ctx) as resp:
+            return resp.read().decode("utf-8", errors="ignore")
+
     collected_by_vol: dict[str, dict] = {}
     for q_idx, vq in enumerate(volume_queries):
-        if q_idx >= 2 and "50 мл" in collected_by_vol:
+        if q_idx == 2 and "50 мл" in collected_by_vol:
+            continue
+        if q_idx == 3 and ("50 мл" in collected_by_vol and "100 мл" in collected_by_vol):
             continue
         for eng_name, engine_tpl in (
             ("yahoo", f"https://search.yahoo.com/search?p={vq}"),
-            ("ddg", f"https://html.duckduckgo.com/html/?q={vq}"),
+            ("ddg_lite", f"https://lite.duckduckgo.com/lite/?q={vq}"),
+            ("ddg_html", f"https://html.duckduckgo.com/html/?q={vq}"),
             ("bing", f"https://www.bing.com/search?q={vq}"),
-            ("yandex", f"https://ya.ru/search/?text={vq}"),
             ("google", f"https://www.google.com/search?q={vq}&hl=ru"),
         ):
-            try:
-                await page.goto(engine_tpl, timeout=14000, wait_until="domcontentloaded")
-                await page.wait_for_timeout(850)
-                s_html = await page.content()
-                decoded_html = _unq(s_html).lower()
-                if url_slug.lower() not in decoded_html and "aroma-butik.ru" not in decoded_html:
+            s_html = ""
+            # Сначала пробуем быстрый прямой HTTP-запрос (мимо прокси и без капчи браузера!)
+            if eng_name in ("yahoo", "ddg_lite", "ddg_html", "bing"):
+                try:
+                    s_html = await asyncio.to_thread(_direct_http_fetch, engine_tpl)
+                except Exception:
+                    s_html = ""
+            # Если прямой HTTP не вернул сниппет — открываем во вкладке Playwright
+            if not s_html or (slug_lower not in _unq(s_html).lower() and "aroma-butik" not in _unq(s_html).lower()):
+                try:
+                    await page.goto(engine_tpl, timeout=11000, wait_until="domcontentloaded")
+                    await page.wait_for_timeout(700)
+                    s_html = await page.content()
+                except Exception:
                     continue
-                s_offers = _parse_ab_snippets(s_html, product_url.split("?")[0])
-                if s_offers:
-                    print(f"    🔎 [{store_name}] Поисковик {eng_name} (запрос #{q_idx+1}) отдал: {[o['volume'] + '=' + str(o['price']) for o in s_offers]}")
-                    for off in s_offers:
-                        v_k = off["volume"]
-                        if v_k not in collected_by_vol or off["price"] < collected_by_vol[v_k]["price"]:
-                            collected_by_vol[v_k] = off
-                    break
-            except Exception:
+
+            decoded_html = _unq(s_html).lower()
+            if slug_lower not in decoded_html and "aroma-butik.ru" not in decoded_html:
                 continue
+            s_offers = _parse_ab_snippets(s_html, product_url.split("?")[0])
+            if s_offers:
+                print(f"    🔎 [{store_name}] Поисковик {eng_name} (запрос #{q_idx+1}) отдал: {[o['volume'] + '=' + str(o['price']) for o in s_offers]}")
+                for off in s_offers:
+                    v_k = off["volume"]
+                    if v_k not in collected_by_vol or off["price"] < collected_by_vol[v_k]["price"]:
+                        collected_by_vol[v_k] = off
+                break
 
     if collected_by_vol:
         return list(collected_by_vol.values()), None
@@ -3684,7 +3638,9 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
             all_scraped_reviews.extend(l_reviews)
 
         # 5. Запись цен в БД
-        stores_to_clean = list({off["store_name"] for off in found_offers} | set(confirmed_not_found_stores))
+        # Обязательно очищаем старые/ошибочные записи Арома-Бутика (например, вчерашние 75 мл = 4 300 ₽ из v54.0),
+        # чтобы в карточке НИКОГДА не залипали фантомные объёмы, если Арома-Бутик временно ответил 403!
+        stores_to_clean = list({off["store_name"] for off in found_offers} | set(confirmed_not_found_stores) | {"Арома-Бутик"})
         for st_name in stores_to_clean:
             safe_db(
                 supabase.table("perfume_prices")
@@ -3875,7 +3831,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v56.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v57.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
