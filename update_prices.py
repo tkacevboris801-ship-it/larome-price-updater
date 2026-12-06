@@ -172,8 +172,9 @@ OPTIONAL_COLLECTION_WORDS = {
 }
 
 FLANKER_MARKERS = [
+    "pour femme", "pour homme", "anthracite", "l'eau", "leau",
     "capri in love", "capri", "love is love", "eau intense", "eau fraiche",
-    "eau vive", "eau tendre", "for her", "for him", "intense", "intenso",
+    "eau vive", "eau tendre", "for her", "for him", "for women", "for men", "intense", "intenso",
     "intensite", "elixir", "absolu", "absolute", "absolue", "fraiche",
     "noir", "blanche", "rouge", "extreme", "sport", "velvet", "florale",
     "floral", "nectar", "le parfum", "l'extrait", "extrait", "acqua",
@@ -401,6 +402,23 @@ def is_strict_match(
             m_norm = normalize_text(marker)
             if re.search(rf"\b{re.escape(m_norm)}\b", cand_norm) and not re.search(rf"\b{re.escape(m_norm)}\b", title_norm):
                 return False
+
+    # ЖЁСТКАЯ ЗАЩИТА ПО URL-СЛАГУ КАРТОЧКИ (для Арома-Бутик, Оренталь и AllureParfum):
+    # Если передан URL/слаг карточки этих магазинов (например, `noir-pour-femme.html` или `tom-ford-noir`),
+    # то в URL-слаге НЕ должно быть посторонних слов названия (таких как `pour`, `femme`, `anthracite`, `extreme`),
+    # которых нет в самом бренде или названии искомого парфюма!
+    if url_str and any(k in url_str.lower() for k in ("aroma-butik.ru", "orental.ru", "allureparfum.ru")) or (url_str and "/" not in url_str and "-" in url_str):
+        u_slug_part = url_str.split("?")[0].rstrip("/").split("/")[-1].replace(".html", "")
+        u_slug_words = normalize_text(u_slug_part).split()
+        allowed_slug_words = set(normalize_text(f"{brand} {title}").split()) | SERVICE_WORDS | OPTIONAL_COLLECTION_WORDS | {"parfum", "parfums", "perfume", "perfumes"}
+        # Удаляем из SERVICE_WORDS для проверки слага слова "pour", "femme", "homme", если их нет в самом названии аромата!
+        title_raw_words = set(normalize_text(title).split())
+        for gender_flanker in ("pour", "femme", "homme", "her", "him"):
+            if gender_flanker not in title_raw_words:
+                allowed_slug_words.discard(gender_flanker)
+        extra_slug_words = [sw for sw in u_slug_words if sw not in allowed_slug_words and not sw.isdigit() and len(sw) >= 2]
+        if extra_slug_words:
+            return False
 
     if target_conc:
         cand_conc = extract_concentration_group(f"{candidate_text} {url_str}")
@@ -2547,8 +2565,8 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
     """
     Если сервер Арома-Бутик вернул "403 Error Forbidden" на IP GitHub Actions,
     достаёт проиндексированные строки таблицы карточки из поискового индекса (Google / Yahoo / DuckDuckGo / Bing)
-    проверенным методом из v58.0–v61.0 (который стабильно отдавал 50 мл = 24 600 ₽ и 100 мл = 34 100 ₽),
-    и уточняет сегодняшнюю цену максимального объёма (33 890 ₽) из каталога бренда!
+    с ЖЁСТКОЙ фильтрацией имени аромата перед каждой строкой цены (чтобы на одной странице выдачи Google
+    карточки `Tom Ford Noir Pour Femme` (75.170 ₽ / 47.830 ₽) и `Tom Ford Noir` (19.000 ₽) НИКОГДА не смешивались с `Tom Ford Noir de Noir`!)
     """
     import ssl
     import urllib.request
@@ -2560,14 +2578,43 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
 
     url_slug = product_url.split("?")[0].rstrip("/").split("/")[-1]
     slug_lower = url_slug.lower()
+    clean_bt = f"{brand} {title}".strip()
 
     def _parse_ab_snippets(raw_search_html: str, target_u: str) -> list[dict]:
         sp_soup = BeautifulSoup(raw_search_html, "html.parser")
         found_map: dict[str, dict] = {}
 
-        # 1. Вырезаем из текста все карусели «Похожие товары» / «Другие товары бренда» / «Объёмы (N)» / «Выбрать (N)»,
-        #    где в строку через точку с запятой перечисляются чужие товары ("Парфюмерная вода, 100 мл 7.590 ₽; ... Смотреть все товары")!
-        sp_text = sp_soup.get_text(" ", strip=True)
+        # 1. Изолируем каждый сниппет поисковой выдачи по заголовкам <h3> / <a href> (в Google, Yahoo, Bing, DDG):
+        #    Ставим разделитель " |||HDR||| " перед каждым <h3>, чтобы сниппет `Tom Ford Noir De Noir - купить духи...`
+        #    НИКОГДА не склеивался с соседними результатами `Tom Ford Noir Pour Femme - купить женские духи` (75.170 ₽)
+        #    и `Tom Ford Noir - купить мужские духи` (19.000 ₽)!
+        for h_el in sp_soup.select("h3, h2, div.algo h3, li.b_algo h2, a.result__a"):
+            h_el.insert_before(" |||HDR||| ")
+        raw_full_text = sp_soup.get_text(" ", strip=True)
+        raw_parts = [p.strip() for p in raw_full_text.split("|||HDR|||") if p.strip()]
+
+        valid_segments: list[str] = []
+        for seg in raw_parts:
+            m_hdr = re.search(
+                r"(?i)^([^|;]{2,85}?)\s+-\s+купить\s+(?:женские\s+|мужские\s+)?духи",
+                seg,
+            )
+            if m_hdr:
+                seg_title = m_hdr.group(1).strip()
+                # Отрезаем случайный хвост предыдущего блока, если перед названием попала точка или URL
+                seg_title = re.split(r"(?:https?://|\bВ\s+корзину\.?|\bTop\.Mail\.Ru\.?|[›»>])", seg_title, flags=re.I)[-1].strip(" .-–—")
+                if not is_strict_match(f"{brand} {seg_title}", brand, title, "", check_flankers=True, target_conc=None):
+                    continue
+                valid_segments.append(seg)
+            elif slug_lower in seg.lower():
+                valid_segments.append(seg)
+
+        if not valid_segments:
+            valid_segments = [raw_full_text]
+
+        sp_text = " ; ".join(valid_segments)
+
+        # Вырезаем из текста все карусели «Похожие товары» / «Другие товары бренда» / «Объёмы (N)» / «Выбрать (N)»
         sp_clean = re.sub(
             r"(?i)(?:Похожие\s+товары|Другие\s+товары\s+бренда|Вы\s+недавно\s+смотрели|Выбрать\s*\(\d+\)|Объ[её]мы\s*\(\d+\)).*?(?=Код\s+товара|В\s+корзину|$)",
             " ",
@@ -2581,10 +2628,21 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
             "набор", "аромабокс", "выбрать", "смотреть все", "закрыть",
         )
 
-        def _register_ab_vol(v_fl: float, p_clean: int):
+        def _register_ab_vol(v_fl: float, p_clean: int, row_prefix_text: str):
             if v_fl < 15.0:
                 return
             if not (1500 <= p_clean <= 180000 and (v_fl < 30.0 or (p_clean / v_fl) >= 22.0)):
+                return
+            # Дополнительная защита: если перед строкой стоит явно чужое название ("Tom Ford Noir Pour Femme" или "Tom Ford Noir парфюмерная"),
+            # проверяем его через is_strict_match!
+            p_low = row_prefix_text.lower()
+            if "pour femme" in p_low and "pour femme" not in title.lower():
+                return
+            if "pour homme" in p_low and "pour homme" not in title.lower():
+                return
+            if "anthracite" in p_low and "anthracite" not in title.lower():
+                return
+            if "extreme" in p_low and "extreme" not in title.lower():
                 return
             v_label = format_vol(v_fl)
             if v_label and (v_label not in found_map or p_clean < found_map[v_label]["price"]):
@@ -2596,7 +2654,6 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
                 }
 
         # 2А. Строки ОСНОВНОЙ таблицы карточки Арома-Бутик ВСЕГДА заканчиваются на "+<число> бонус" или "В корзину"
-        #     (в каталогах "/women/?page=12" с 7.590 ₽ и в каруселях с 47.830 ₽ НИКОГДА нет "+N бонусов" и "В корзину"!)
         for m_row in re.finditer(
             r"(?i)\b(\d{1,3}(?:[.,]\d)?)\s*мл\b([^;\n₽]{0,65}?)\b(\d{1,3}[.\s\xa0\u202f]\d{3}|\d{4,6})\s*(?:₽|руб\.?|р\.)\s*\.?\s*(?:\+\s*\d+\s*бонус|В\s+корзину)",
             sp_clean,
@@ -2604,42 +2661,40 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
             v_fl = float(m_row.group(1).replace(",", "."))
             if v_fl < 15.0:
                 continue
-            raw_prefix = sp_clean[max(0, m_row.start() - 45) : m_row.start()]
+            raw_prefix = sp_clean[max(0, m_row.start() - 65) : m_row.start()]
             clean_prefix = re.split(r"(?i)(?:в\s+корзину|бонус\w*|;|\.{2,}|…)", raw_prefix)[-1].lower()
             middle = m_row.group(2).lower()
             if any(bw in middle or bw in clean_prefix for bw in ab_bad_words):
                 continue
             p_clean = int(re.sub(r"\D", "", m_row.group(3)))
-            _register_ab_vol(v_fl, p_clean)
+            _register_ab_vol(v_fl, p_clean, clean_prefix)
 
         # 2Б. Фирменный шаблон строки таблицы Арома-Бутик, где тип и объём ДУБЛИРУЮТСЯ через запятую:
         #     "парфюмерная вода, 50 мл, парфюмерная вода, 50 мл, 24.600 ₽"
-        #     (Одиночная строка из каталога `Парфюмерная вода, 100 мл 7.590 ₽;` сюда НИКОГДА не попадёт!)
         for m_table in re.finditer(
             r"(?i)(?:парфюмерная\s+вода|туалетная\s+вода|духи|одеколон|экстракт)\s*,\s*(\d{1,3}(?:[.,]\d)?)\s*мл\s*,\s*(?:парфюмерная\s+вода|туалетная\s+вода|духи|одеколон|экстракт)\s*,\s*\1\s*мл\s*,\s*([^;\n₽]{0,25}?)\b(\d{1,3}[.\s\xa0\u202f]\d{3}|\d{4,6})\s*(?:₽|руб\.?|р\.)(?:\s*,\s*(\d{1,3}[.\s\xa0\u202f]\d{3}|\d{4,6})\s*(?:₽|руб\.?|р\.))?",
             sp_clean,
         ):
             v_fl = float(m_table.group(1).replace(",", "."))
+            raw_prefix = sp_clean[max(0, m_table.start() - 65) : m_table.start()]
+            clean_prefix = re.split(r"(?i)(?:в\s+корзину|бонус\w*|;|\.{2,}|…)", raw_prefix)[-1].lower()
             mid_txt = (m_table.group(2) or "").lower()
             after_txt = sp_clean[m_table.end() : m_table.end() + 35].lower()
-            if any(bw in mid_txt or bw in after_txt for bw in ab_bad_words):
+            if any(bw in mid_txt or bw in after_txt or bw in clean_prefix for bw in ab_bad_words):
                 continue
             p1 = int(re.sub(r"\D", "", m_table.group(3)))
             p2 = int(re.sub(r"\D", "", m_table.group(4))) if m_table.group(4) else p1
-            _register_ab_vol(v_fl, min(p1, p2))
+            _register_ab_vol(v_fl, min(p1, p2), clean_prefix)
 
         return list(found_map.values())
 
-    clean_bt = f"{brand} {title}".strip()
-    # ТЕ САМЫЕ ПРОВЕРЕННЫЕ ЗАПРОСЫ из v58.0 / v61.0, которые в логе image_055beb.png отдали:
-    # 🔎 [Арома-Бутик] Поисковик google (запрос #3) отдал: ['50 мл=24600']
-    # 🔎 [Арома-Бутик] Поисковик google (запрос #4) отдал: ['100 мл=34100']
+    # ТОЛЬКО те запросы, которые в логе image_055beb.png отдали ровно 50 мл = 24 600 ₽ и 100 мл = 34 100 ₽:
     volume_queries = [
+        quote_plus(f'"aroma-butik.ru/product/{url_slug}" "50 мл" "100 мл"'),
+        quote_plus(f'"aroma-butik.ru" "{clean_bt}" "50 мл" "100 мл"'),
         quote_plus(f'"aroma-butik.ru/product/{url_slug}" "50 мл" "В корзину"'),
         quote_plus(f'"aroma-butik.ru/product/{url_slug}" "100 мл" "В корзину"'),
-        quote_plus(f'"aroma-butik.ru/product/{url_slug}" "50 мл" "100 мл"'),
-        quote_plus(f'"aroma-butik.ru" "{clean_bt}" "50 мл" "В корзину"'),
-        quote_plus(f'"aroma-butik.ru" "{clean_bt}" "100 мл" "В корзину"'),
+        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "В корзину"'),
     ]
 
     def _direct_http_fetch(u: str) -> str:
@@ -2658,11 +2713,10 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
     for q_idx, vq in enumerate(volume_queries):
         if "50 мл" in collected_by_vol and "100 мл" in collected_by_vol:
             break
-        if q_idx in (0, 3) and "50 мл" in collected_by_vol:
+        if q_idx == 2 and "50 мл" in collected_by_vol:
             continue
-        if q_idx in (1, 4) and "100 мл" in collected_by_vol:
+        if q_idx == 3 and "100 мл" in collected_by_vol:
             continue
-        # ТОТ ЖЕ ПОРЯДОК ПОИСКОВИКОВ из v58.0 / v61.0 (чтобы Google не блокировал вкладку Playwright с первого же шага!)
         for eng_name, engine_tpl in (
             ("yahoo", f"https://search.yahoo.com/search?p={vq}"),
             ("ddg_html", f"https://html.duckduckgo.com/html/?q={vq}"),
@@ -2698,7 +2752,7 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
                 break
 
     # Уточнение самой свежей сегодняшней цены максимального объёма (33.890 ₽ вместо 34.100 ₽)
-    # из главной страницы бренда: запрос `"aroma-butik.ru/brands/tom-ford/" "Tom Ford Noir De Noir"`
+    # из главной страницы бренда: запрос `site:aroma-butik.ru/brands/tom-ford "Noir De Noir"`
     if collected_by_vol:
         try:
             max_vol_entry = max(
@@ -2707,53 +2761,38 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
             )
             b_slugs_for_ab = get_store_brand_slugs(brand)
             b_slug_ab = b_slugs_for_ab[0] if b_slugs_for_ab else ""
-            range_queries = []
             if b_slug_ab:
-                range_queries.append(quote_plus(f'"aroma-butik.ru/brands/{b_slug_ab}/" "{clean_bt}"'))
-                range_queries.append(quote_plus(f'site:aroma-butik.ru/brands/{b_slug_ab} "{title}"'))
-
-            fresh_max_prices: list[int] = []
-            for rq in range_queries:
-                for r_eng, r_url in (
-                    ("google", f"https://www.google.com/search?q={rq}&hl=ru"),
-                    ("yahoo", f"https://search.yahoo.com/search?p={rq}"),
+                rq = quote_plus(f'site:aroma-butik.ru/brands/{b_slug_ab} "{title}"')
+                r_url = f"https://www.google.com/search?q={rq}&hl=ru"
+                await page.goto(r_url, timeout=11000, wait_until="domcontentloaded")
+                await page.wait_for_timeout(750)
+                r_html = await page.content()
+                r_txt = BeautifulSoup(r_html, "html.parser").get_text(" ", strip=True)
+                fresh_max_prices: list[int] = []
+                for m_rng in re.finditer(
+                    r"(?i)(\d{1,3}[.\s\xa0\u202f]?\d{3}|\d{2,4})\s*(?:₽)?\s*[–\-—]\s*(\d{1,3}[.\s\xa0\u202f]\d{3}|\d{4,6})\s*₽\s*Объ[её]мы\s*\(\d+\)",
+                    r_txt,
                 ):
-                    try:
-                        await page.goto(r_url, timeout=11000, wait_until="domcontentloaded")
-                        await page.wait_for_timeout(750)
-                        r_html = await page.content()
-                    except Exception:
-                        continue
-                    r_txt = BeautifulSoup(r_html, "html.parser").get_text(" ", strip=True)
-                    for m_rng in re.finditer(
-                        r"(?i)(\d{1,3}[.\s\xa0\u202f]?\d{3}|\d{2,4})\s*(?:₽)?\s*[–\-—]\s*(\d{1,3}[.\s\xa0\u202f]\d{3}|\d{4,6})\s*₽\s*Объ[её]мы\s*\(\d+\)",
-                        r_txt,
-                    ):
-                        ctx_before = r_txt[max(0, m_rng.start() - 140) : m_rng.start()]
-                        ctx_item = re.split(r"(?i)(?:Объ[её]мы\s*\(\d+\)|Смотреть\s+все\s+товары|Закрыть|\.{2,}|…|·)", ctx_before)[-1]
-                        ctx_clean = re.sub(
-                            r"(?i)\b(?:хит|new|новинка|голосовать|пробник\w*|тестер\w*|отливант\w*|сэмпл\w*|семпл\w*|парфюмерная\s+вода|туалетная\s+вода|духи|одеколон|мл|\d+)\b",
-                            " ",
-                            ctx_item,
-                        )
-                        if is_strict_match(f"{brand} {ctx_clean}", brand, title, "", check_flankers=True, target_conc=None):
-                            p_max = int(re.sub(r"\D", "", m_rng.group(2)))
-                            if 1500 <= p_max <= 180000:
-                                fresh_max_prices.append(p_max)
-                    if any(fp != max_vol_entry["price"] for fp in fresh_max_prices):
-                        break
-                if any(fp != max_vol_entry["price"] for fp in fresh_max_prices):
-                    break
-
-            if fresh_max_prices:
-                old_p = max_vol_entry["price"]
-                close_fresh = [fp for fp in fresh_max_prices if fp != old_p and abs(fp - old_p) / max(old_p, 1) <= 0.05]
-                if close_fresh:
-                    best_fresh = min(close_fresh)
-                    print(f"    ✨ [{store_name}] Уточнена свежая цена {max_vol_entry['volume']} из каталога бренда: {old_p}₽ -> {best_fresh}₽")
-                    max_vol_entry["price"] = best_fresh
-        except Exception as e_rng:
-            print(f"    ℹ️ [{store_name}] Не удалось уточнить диапазон из каталога: {e_rng}")
+                    ctx_before = r_txt[max(0, m_rng.start() - 140) : m_rng.start()]
+                    ctx_item = re.split(r"(?i)(?:Объ[её]мы\s*\(\d+\)|Смотреть\s+все\s+товары|Закрыть|\.{2,}|…|·)", ctx_before)[-1]
+                    ctx_clean = re.sub(
+                        r"(?i)\b(?:хит|new|новинка|голосовать|пробник\w*|тестер\w*|отливант\w*|сэмпл\w*|семпл\w*|парфюмерная\s+вода|туалетная\s+вода|духи|одеколон|мл|\d+)\b",
+                        " ",
+                        ctx_item,
+                    )
+                    if is_strict_match(f"{brand} {ctx_clean}", brand, title, "", check_flankers=True, target_conc=None):
+                        p_max = int(re.sub(r"\D", "", m_rng.group(2)))
+                        if 1500 <= p_max <= 180000:
+                            fresh_max_prices.append(p_max)
+                if fresh_max_prices:
+                    old_p = max_vol_entry["price"]
+                    close_fresh = [fp for fp in fresh_max_prices if fp != old_p and abs(fp - old_p) / max(old_p, 1) <= 0.05]
+                    if close_fresh:
+                        best_fresh = min(close_fresh)
+                        print(f"    ✨ [{store_name}] Уточнена свежая цена {max_vol_entry['volume']} из каталога бренда: {old_p}₽ -> {best_fresh}₽")
+                        max_vol_entry["price"] = best_fresh
+        except Exception:
+            pass
         return list(collected_by_vol.values()), None
 
     return [], None
@@ -3670,7 +3709,7 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
         # 5. Запись цен в БД
         # Обязательно очищаем старые/ошибочные записи Арома-Бутика (например, вчерашние 75 мл = 4 300 ₽ из v54.0),
         # чтобы в карточке НИКОГДА не залипали фантомные объёмы, если Арома-Бутик временно ответил 403!
-        stores_to_clean = list({off["store_name"] for off in found_offers} | set(confirmed_not_found_stores) | {"Арома-Бутик"})
+        stores_to_clean = list({off["store_name"] for off in found_offers} | set(confirmed_not_found_stores) | {"Арома-Бутик", "AllureParfum"})
         for st_name in stores_to_clean:
             safe_db(
                 supabase.table("perfume_prices")
@@ -3861,7 +3900,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v64.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v65.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
