@@ -2729,9 +2729,9 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
                         collected_by_vol[v_k] = off
                 break
 
-    # Уточнение самой свежей максимальной цены из каталога бренда Арома-Бутик ("530 ₽ – 33.890 ₽ Объёмы (8)"),
-    # который поисковики переиндексируют каждый день: если максимальный объём (например 100 мл) в карточке имел
-    # цену чуть выше сегодняшнего верхнего порога диапазона (34.100 ₽ vs 33.890 ₽ в пределах 3%),
+    # Уточнение самой свежей максимальной цены из каталога бренда Арома-Бутик ("Tom Ford Noir De Noir. 17 955. 530 ₽ – 33.890 ₽Объёмы (8)"),
+    # который Google переиндексирует каждый день: если максимальный объём (например 100 мл) в кеше карточки имел
+    # цену чуть выше сегодняшнего верхнего порога диапазона (34.100 ₽ vs 33.890 ₽),
     # подставляем точную сегодняшнюю цену 33.890 ₽!
     if collected_by_vol:
         try:
@@ -2739,48 +2739,61 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
                 collected_by_vol.values(),
                 key=lambda x: float(re.match(r"^(\d+(?:[.,]\d+)?)", x["volume"]).group(1).replace(",", ".")),
             )
-            range_q = quote_plus(f'"aroma-butik.ru" "{clean_bt}" "Объёмы ("')
-            for r_eng, r_url in (
-                ("yahoo", f"https://search.yahoo.com/search?p={range_q}"),
-                ("ddg_html", f"https://html.duckduckgo.com/html/?q={range_q}"),
-                ("bing", f"https://www.bing.com/search?q={range_q}"),
-                ("google", f"https://www.google.com/search?q={range_q}&hl=ru"),
-            ):
-                r_html = ""
-                try:
-                    r_html = await asyncio.to_thread(_direct_http_fetch, r_url)
-                except Exception:
-                    r_html = ""
-                if not r_html or "объёмы" not in _unq(r_html).lower():
-                    try:
-                        await page.goto(r_url, timeout=10000, wait_until="domcontentloaded")
-                        await page.wait_for_timeout(600)
-                        r_html = await page.content()
-                    except Exception:
-                        continue
-                r_txt = BeautifulSoup(r_html, "html.parser").get_text(" ", strip=True)
-                # Ищем паттерн "<brand/title> ... <min> ₽ – <max> ₽ Объёмы (N)"
-                fresh_max_prices = []
-                for m_rng in re.finditer(
-                    r"(?i)(\d{1,3}[.\s\xa0\u202f]?\d{3}|\d{3,4})\s*₽\s*[–\-—]\s*(\d{1,3}[.\s\xa0\u202f]\d{3}|\d{4,6})\s*₽\s*Объ[её]мы\s*\(\d+\)",
-                    r_txt,
-                ):
-                    ctx_before = r_txt[max(0, m_rng.start() - 120) : m_rng.start()]
-                    if is_strict_match(f"{brand} {ctx_before}", brand, title, url_slug, check_flankers=True, target_conc=None):
-                        p_max = int(re.sub(r"\D", "", m_rng.group(2)))
-                        if 1500 <= p_max <= 180000:
-                            fresh_max_prices.append(p_max)
+            b_slugs_for_ab = get_store_brand_slugs(brand)
+            b_slug_ab = b_slugs_for_ab[0] if b_slugs_for_ab else ""
+            range_queries = []
+            if b_slug_ab:
+                range_queries.append(quote_plus(f'"aroma-butik.ru/brands/{b_slug_ab}" "{title}"'))
+            range_queries.append(quote_plus(f'"aroma-butik.ru" "{clean_bt}" "Объёмы"'))
+
+            fresh_max_prices: list[int] = []
+            for rq in range_queries:
                 if fresh_max_prices:
-                    old_p = max_vol_entry["price"]
-                    # Берём ту цену из свежего диапазона каталога, которая отличается от кеша карточки не более чем на 4% (например, 33890 vs 34100)
-                    close_fresh = [fp for fp in fresh_max_prices if fp != old_p and abs(fp - old_p) / max(old_p, 1) <= 0.04]
-                    if close_fresh:
-                        best_fresh = min(close_fresh, key=lambda fp: abs(fp - old_p))
-                        print(f"    ✨ [{store_name}] Уточнена свежая цена {max_vol_entry['volume']} из каталога бренда: {old_p}₽ -> {best_fresh}₽")
-                        max_vol_entry["price"] = best_fresh
                     break
-        except Exception:
-            pass
+                for r_eng, r_url in (
+                    ("google", f"https://www.google.com/search?q={rq}&hl=ru"),
+                    ("yahoo", f"https://search.yahoo.com/search?p={rq}"),
+                    ("bing", f"https://www.bing.com/search?q={rq}"),
+                ):
+                    r_html = ""
+                    if r_eng != "google":
+                        try:
+                            r_html = await asyncio.to_thread(_direct_http_fetch, r_url)
+                        except Exception:
+                            r_html = ""
+                    if not r_html or ("объем" not in _unq(r_html).lower() and "объём" not in _unq(r_html).lower()):
+                        try:
+                            await page.goto(r_url, timeout=11000, wait_until="domcontentloaded")
+                            await page.wait_for_timeout(750)
+                            r_html = await page.content()
+                        except Exception:
+                            continue
+                    r_txt = BeautifulSoup(r_html, "html.parser").get_text(" ", strip=True)
+                    # Ищем паттерн "<min> ₽ – <max> ₽ Объёмы (N)" (включая слитное написание "33.890 ₽Объёмы (8)")
+                    for m_rng in re.finditer(
+                        r"(?i)(\d{1,3}[.\s\xa0\u202f]?\d{3}|\d{2,4})\s*(?:₽)?\s*[–\-—]\s*(\d{1,3}[.\s\xa0\u202f]\d{3}|\d{4,6})\s*₽\s*Объ[её]мы\s*\(\d+\)",
+                        r_txt,
+                    ):
+                        ctx_before = r_txt[max(0, m_rng.start() - 140) : m_rng.start()]
+                        # Отрезаем предыдущие карточки каталога по маркеру "Объёмы (N)" или "Смотреть все товары" или "ХИТ"
+                        ctx_item = re.split(r"(?i)(?:Объ[её]мы\s*\(\d+\)|Смотреть\s+все\s+товары|Закрыть|\.{2,}|…)", ctx_before)[-1]
+                        ctx_clean = re.sub(r"(?i)\b(?:хит|new|новинка|голосовать|\d+)\b", " ", ctx_item)
+                        if is_strict_match(f"{brand} {ctx_clean}", brand, title, "", check_flankers=True, target_conc=None):
+                            p_max = int(re.sub(r"\D", "", m_rng.group(2)))
+                            if 1500 <= p_max <= 180000:
+                                fresh_max_prices.append(p_max)
+                    if fresh_max_prices:
+                        break
+
+            if fresh_max_prices:
+                old_p = max_vol_entry["price"]
+                close_fresh = [fp for fp in fresh_max_prices if fp != old_p and abs(fp - old_p) / max(old_p, 1) <= 0.05]
+                if close_fresh:
+                    best_fresh = min(close_fresh, key=lambda fp: abs(fp - old_p))
+                    print(f"    ✨ [{store_name}] Уточнена свежая цена {max_vol_entry['volume']} из каталога бренда: {old_p}₽ -> {best_fresh}₽")
+                    max_vol_entry["price"] = best_fresh
+        except Exception as e_rng:
+            print(f"    ℹ️ [{store_name}] Не удалось уточнить диапазон из каталога: {e_rng}")
         return list(collected_by_vol.values()), None
 
     return [], None
@@ -3888,7 +3901,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v59.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v60.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
