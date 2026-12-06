@@ -2776,9 +2776,15 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
                         r_txt,
                     ):
                         ctx_before = r_txt[max(0, m_rng.start() - 140) : m_rng.start()]
-                        # Отрезаем предыдущие карточки каталога по маркеру "Объёмы (N)" или "Смотреть все товары" или "ХИТ"
-                        ctx_item = re.split(r"(?i)(?:Объ[её]мы\s*\(\d+\)|Смотреть\s+все\s+товары|Закрыть|\.{2,}|…)", ctx_before)[-1]
-                        ctx_clean = re.sub(r"(?i)\b(?:хит|new|новинка|голосовать|\d+)\b", " ", ctx_item)
+                        # Отрезаем предыдущие карточки каталога по маркеру "Объёмы (N)" или "Смотреть все товары" или "Закрыть" или "·"
+                        ctx_item = re.split(r"(?i)(?:Объ[её]мы\s*\(\d+\)|Смотреть\s+все\s+товары|Закрыть|\.{2,}|…|·)", ctx_before)[-1]
+                        # ВАЖНО: в каталоге бренда Арома-Бутик у превью карточки написано "Парфюмерная вода, 2 мл пробник" перед названием,
+                        # поэтому вырезаем технические слова ("пробник", "тестер", "отливант", "сэмпл", "мл"), чтобы STOP_WORDS в is_strict_match не заблокировал совпадение названия!
+                        ctx_clean = re.sub(
+                            r"(?i)\b(?:хит|new|новинка|голосовать|пробник\w*|тестер\w*|отливант\w*|сэмпл\w*|семпл\w*|парфюмерная\s+вода|туалетная\s+вода|духи|одеколон|мл|\d+)\b",
+                            " ",
+                            ctx_item,
+                        )
                         if is_strict_match(f"{brand} {ctx_clean}", brand, title, "", check_flankers=True, target_conc=None):
                             p_max = int(re.sub(r"\D", "", m_rng.group(2)))
                             if 1500 <= p_max <= 180000:
@@ -3902,7 +3908,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v61.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v62.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
