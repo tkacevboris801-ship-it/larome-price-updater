@@ -336,7 +336,31 @@ def is_strict_match(
 
     cand_norm = normalize_text(f"{candidate_text} {url_str}")
     title_norm = normalize_text(title)
-    cand_words = set(cand_norm.split())
+    cand_word_list = cand_norm.split()
+    cand_words = set(cand_word_list)
+
+    # Защита от путаницы ароматов с повторяющимися словами в названии
+    # (например, чтобы «Tom Ford Noir Eau De Parfum» НИКОГДА не совпадал с «Tom Ford Noir de Noir»,
+    # где слово «noir» в чистом названии без бренда и концентрации встречается 2 раза!):
+    brand_raw_clean = strip_accents(brand).strip()
+    title_raw_clean = strip_accents(title).strip()
+    if title_raw_clean.lower().startswith(brand_raw_clean.lower()):
+        title_raw_clean = title_raw_clean[len(brand_raw_clean):].strip(" -–—:")
+    title_only_words = [
+        w for w in normalize_text(title_raw_clean).split()
+        if w not in SERVICE_WORDS and w not in OPTIONAL_COLLECTION_WORDS
+    ]
+    from collections import Counter as _Counter
+    title_word_counts = _Counter(title_only_words)
+    # Считаем вхождения слов только в тексте кандидата (без дублирования из URL!)
+    cand_text_only_words = normalize_text(candidate_text).split()
+    cand_url_only_words = normalize_text(url_str).split()
+    for w_rep, req_cnt in title_word_counts.items():
+        if req_cnt >= 2:
+            cnt_in_text = sum(1 for cw in cand_text_only_words if cw == w_rep)
+            cnt_in_url = sum(1 for uw in cand_url_only_words if uw == w_rep)
+            if max(cnt_in_text, cnt_in_url) < req_cnt:
+                return False
 
     brand_tokens, core_title_tokens, _ = get_core_search_data(brand, title)
 
@@ -2063,11 +2087,12 @@ async def _collect_new_store_candidate_urls(page, store_cfg: dict, brand: str, t
 
 async def extract_orental_volume_pills_only(page, base_product_url: str) -> list[dict]:
     """
-    Специализированный интерактивный парсер таблеток объёма ТОЛЬКО для Оренталь (1000035145.jpg):
+    Специализированный интерактивный парсер таблеток объёма ТОЛЬКО для Оренталь (1000035184.jpg, 1000035186.jpg):
     1) Ищет кнопки ТОЛЬКО с явным словом «мл» («50 мл», «100 мл») внутри секции «Объём»,
        поэтому НИКОГДА не путает «Скидка 30%» в блоке похожих товаров с «30 мл» или «60 мл»!
     2) Жёстко пропускает таблетки «50 мл тестер», «100 мл тестер», «5 мл сэмпл», «10 мл сэмпл», «15 мл сэмпл», «20 мл сэмпл»!
-    3) Прокликивает каждую оригинальную таблетку объёма («50 мл», «100 мл») и считывает её точную цену («25 035 ₽»).
+    3) Использует и Playwright click(force=True), и полный набор JS pointerdown/mousedown/mouseup/click событий,
+       чтобы кнопка «100 мл» на Orental гарантированно переключала цену с 25 035 ₽ на 33 431 ₽!
     """
     pills = await page.evaluate(
         r"""() => {
@@ -2075,16 +2100,15 @@ async def extract_orental_volume_pills_only(page, base_product_url: str) -> list
             const validVols = new Set(['15','20','25','30','35','40','45','50','60','65','70','75','80','85','90','95','100','105','110','120','125','150','175','200','250']);
             const badWords = ['тестер', 'tester', 'сэмпл', 'семпл', 'sample', 'пробник', 'отливант', 'распив', 'уценка', 'витрин', 'рефил', 'спрей', 'лосьон', 'гель', 'дезодорант'];
 
-            // Находим заголовок "Объём" / "Объем" и кнопку "В корзину", чтобы искать таблетки СТРОГО между ними!
-            let volHeaderTop = 120;
-            let maxZoneBottom = 1050;
+            let volHeaderTop = 80;
+            let maxZoneBottom = 1350;
             for (const el of document.querySelectorAll('div, span, p, label, h2, h3, h4')) {
                 const t = (el.innerText || '').trim().toLowerCase();
                 if (t === 'объём' || t === 'объем' || t === 'объём:' || t === 'объем:') {
                     const r = el.getBoundingClientRect();
-                    if (r.top > 50 && r.top < 900) {
-                        volHeaderTop = r.top - 15;
-                        maxZoneBottom = r.bottom + 420;
+                    if (r.top > 30 && r.top < 1100) {
+                        volHeaderTop = r.top - 25;
+                        maxZoneBottom = r.bottom + 520;
                         break;
                     }
                 }
@@ -2095,55 +2119,72 @@ async def extract_orental_volume_pills_only(page, base_product_url: str) -> list
             for (const el of candidates) {
                 if (el.closest('header, nav, footer, [class*="similar"], [class*="recommend"], [class*="related"], [class*="watched"]')) continue;
                 const r = el.getBoundingClientRect();
-                if (r.width < 28 || r.width > 190 || r.height < 20 || r.height > 75) continue;
+                if (r.width < 24 || r.width > 210 || r.height < 18 || r.height > 85) continue;
                 if (r.top < volHeaderTop || r.top > maxZoneBottom) continue;
 
                 const rawTxt = (el.innerText || '').replace(/\s+/g, ' ').trim();
                 if (!rawTxt || rawTxt.length > 28) continue;
                 const lowTxt = rawTxt.toLowerCase();
 
-                // Отсекаем "50 мл тестер", "15 мл сэмпл" и т.д.
                 if (badWords.some(bw => lowTxt.includes(bw))) continue;
 
-                // Проверяем и родительскую таблетку (размером до 200x75), чтобы не взять внутренний span<span>50 мл</span> внутри кнопки <div>50 мл тестер</div>!
+                // Проверяем и родительскую таблетку (размером до 215x85), чтобы не взять внутренний <span>50 мл</span> внутри кнопки <div>50 мл тестер</div>!
                 let parentPillTxt = lowTxt;
                 let p = el.parentElement;
-                for (let d = 0; d < 3 && p && p.tagName !== 'BODY'; d++) {
+                for (let d = 0; d < 4 && p && p.tagName !== 'BODY'; d++) {
                     const pr = p.getBoundingClientRect();
-                    if (pr.width > 205 || pr.height > 80) break;
+                    if (pr.width > 215 || pr.height > 85) break;
                     parentPillTxt += ' ' + (p.innerText || '').toLowerCase();
                     p = p.parentElement;
                 }
                 if (badWords.some(bw => parentPillTxt.includes(bw))) continue;
 
-                // Требуем СТРОГО формат "<число> мл" (никаких голых чисел из "Скидка 30%"!)
+                // Требуем СТРОГО формат "<число> мл"
                 const m = rawTxt.match(/^(\d{1,3}(?:[.,]\d)?)\s*(?:мл|ml)$/i);
                 if (!m) continue;
 
                 const vNum = m[1].replace(',', '.');
                 if (!validVols.has(vNum)) continue;
 
-                // Выбираем самый внешний кликабельный узел таблетки, текст которого равен "<число> мл"
+                // Пропускаем обёртку, если внутри есть дочерний элемент с тем же текстом, а затем поднимаемся к внешней кнопке таблетки
                 let target = el;
                 let curr = el.parentElement;
-                for (let d = 0; d < 4 && curr && curr.tagName !== 'BODY'; d++) {
+                for (let d = 0; d < 5 && curr && curr.tagName !== 'BODY'; d++) {
                     const cr = curr.getBoundingClientRect();
-                    if (cr.width > 195 || cr.height > 75) break;
+                    if (cr.width > 210 || cr.height > 85) break;
                     const ct = (curr.innerText || '').replace(/\s+/g, ' ').trim();
                     if (ct.toLowerCase() === lowTxt) {
                         target = curr;
+                        if (curr.tagName === 'BUTTON' || curr.tagName === 'LABEL' || curr.tagName === 'A' || curr.getAttribute('role') === 'button') {
+                            break;
+                        }
                         curr = curr.parentElement;
                     } else {
                         break;
                     }
                 }
 
-                const st = window.getComputedStyle(target);
-                const bg = st.backgroundColor || '';
-                const rgb = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-                const isDark = rgb ? (parseInt(rgb[1]) < 90 && parseInt(rgb[2]) < 90 && parseInt(rgb[3]) < 90) : false;
-                const cls = String(target.className || '').toLowerCase();
-                const isActive = isDark || cls.includes('active') || cls.includes('selected') || cls.includes('current');
+                let isDark = false;
+                let isActive = false;
+                let checkN = el;
+                for (let d = 0; d < 5 && checkN && checkN.tagName !== 'BODY'; d++) {
+                    const nr = checkN.getBoundingClientRect();
+                    if (d > 0 && (nr.width > 215 || nr.height > 88)) break;
+                    const st = window.getComputedStyle(checkN);
+                    const bg = st.backgroundColor || '';
+                    const rgb = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+                    if (rgb) {
+                        const a = rgb[4] !== undefined ? parseFloat(rgb[4]) : 1.0;
+                        if (a > 0.5 && parseInt(rgb[1]) < 95 && parseInt(rgb[2]) < 95 && parseInt(rgb[3]) < 95) {
+                            isDark = true;
+                        }
+                    }
+                    const cls = String(checkN.className || '').toLowerCase();
+                    if (isDark || cls.includes('active') || cls.includes('selected') || cls.includes('current') || cls.includes('checked')) {
+                        isActive = true;
+                    }
+                    checkN = checkN.parentElement;
+                }
 
                 if (!found.has(vNum) || (isActive && !found.get(vNum).isActive)) {
                     target.setAttribute('data-orental-vol', vNum);
@@ -2169,23 +2210,40 @@ async def extract_orental_volume_pills_only(page, base_product_url: str) -> list
         try:
             price_before = await extract_active_price_from_dom(page)
             if idx > 0 or not pill.get("isActive"):
+                await page.evaluate(
+                    r"""(v) => {
+                        const b = document.querySelector(`[data-orental-vol="${v}"]`);
+                        if (b && b.scrollIntoView) b.scrollIntoView({ block: 'center', inline: 'center' });
+                    }""",
+                    vol_num_str,
+                )
+                await page.wait_for_timeout(120)
                 loc = page.locator(f'[data-orental-vol="{vol_num_str}"]').first
                 try:
-                    await loc.click(timeout=2000)
+                    await loc.click(timeout=2000, force=True)
                 except Exception:
-                    await page.evaluate(
-                        r"""(v) => {
-                            const b = document.querySelector(`[data-orental-vol="${v}"]`);
-                            if (b) { try { b.click(); } catch (e) {} }
-                        }""",
-                        vol_num_str,
-                    )
-                for _ in range(12):
+                    pass
+                await page.evaluate(
+                    r"""(v) => {
+                        const b = document.querySelector(`[data-orental-vol="${v}"]`);
+                        if (!b) return;
+                        const nodes = [b, ...Array.from(b.querySelectorAll('*')), b.parentElement].filter(Boolean);
+                        for (const n of nodes) {
+                            try {
+                                n.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+                                n.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+                                n.click();
+                            } catch (e) {}
+                        }
+                    }""",
+                    vol_num_str,
+                )
+                for _ in range(16):
                     await page.wait_for_timeout(150)
                     p_now = await extract_active_price_from_dom(page)
                     if p_now and price_before and p_now != price_before:
                         break
-                await page.wait_for_timeout(250)
+                await page.wait_for_timeout(300)
 
             if not await check_current_variant_in_stock(page):
                 continue
@@ -2193,7 +2251,7 @@ async def extract_orental_volume_pills_only(page, base_product_url: str) -> list
             p_val = await extract_active_price_from_dom(page)
             v_fl = float(vol_num_str)
             if p_val and 1500 <= int(p_val) <= 180000:
-                if v_fl >= 30.0 and (int(p_val) < 2200 or (int(p_val) / v_fl) < 22.0):
+                if v_fl >= 30.0 and (int(p_val) < 2200 or (int(p_val) / v_fl) < 25.0):
                     continue
                 seen_vols.add(v_str)
                 offers.append({
@@ -2573,15 +2631,26 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
             "набор", "аромабокс", "выбрать", "смотреть все",
         )
 
-        # 2. Каждая строка ОСНОВНОЙ таблицы Арома-Бутик заканчивается маркером "+<число> бонус(а/ов)".
-        #    Разбиваем сниппет строго по границам предыдущего "В корзину" / "+... бонус" / "...",
-        #    чтобы повторение объёма в строке ("Tom Ford Noir De Noir парфюмерная вода, 50 мл, парфюмерная вода, 50 мл, 24.600 ₽. +984 бонуса. В корзину")
-        #    корректно считывало ПОСЛЕДНИЙ "<число> мл" перед ценой и минимальную цену со скидкой ("-10% 3.690 ₽, 3.321 ₽")!
-        for m_bonus in re.finditer(r"(?i)\+\s*\d+\s*бонус\w*", sp_clean):
-            end_pos = m_bonus.start()
+        def _register_ab_vol(v_fl: float, p_clean: int):
+            if v_fl < 15.0:
+                return
+            if not (1500 <= p_clean <= 180000 and (v_fl < 30.0 or (p_clean / v_fl) >= 22.0)):
+                return
+            v_label = format_vol(v_fl)
+            if v_label and (v_label not in found_map or p_clean < found_map[v_label]["price"]):
+                found_map[v_label] = {
+                    "store_name": store_name,
+                    "volume": v_label,
+                    "price": p_clean,
+                    "store_url": target_u,
+                }
+
+        # 2А. Разрезаем сниппет по каждому маркеру "+<число> бонус" или "В корзину"
+        for m_end in re.finditer(r"(?i)(?:\+\s*\d+\s*бонус\w*|в\s+корзину)", sp_clean):
+            end_pos = m_end.start()
             start_pos = max(0, end_pos - 240)
             row_chunk = sp_clean[start_pos:end_pos]
-            row_chunk = re.split(r"(?i)(?:в\s+корзину|\+\s*\d+\s*бонус\w*|\.{2,}|…|;)", row_chunk)[-1]
+            row_chunk = re.split(r"(?i)(?:в\s+корзину|\+\s*\d+\s*бонус\w*|\.{2,}|…|;|Смотреть\s+все\s+товары)", row_chunk)[-1]
 
             vol_matches = list(re.finditer(r"(?i)\b(\d{1,3}(?:[.,]\d)?)\s*мл\b", row_chunk))
             if not vol_matches:
@@ -2591,9 +2660,8 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
             if v_fl < 15.0:
                 continue
 
-            # Проверяем стоп-слова от первого упоминания этого же объёма в строке (или за 35 символов до него) до цены
             first_v_pos = next((vm.start() for vm in vol_matches if vm.group(1) == last_v.group(1)), last_v.start())
-            row_ctx = row_chunk[max(0, first_v_pos - 35):].lower()
+            row_ctx = row_chunk[max(0, first_v_pos - 30):].lower()
             if any(bw in row_ctx for bw in ab_bad_words):
                 continue
 
@@ -2604,15 +2672,23 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
             ]
             valid_p = [p for p in prices if 1500 <= p <= 180000 and (v_fl < 30.0 or (p / v_fl) >= 22.0)]
             if valid_p:
-                p_clean = min(valid_p)
-                v_label = format_vol(v_fl)
-                if v_label and (v_label not in found_map or p_clean < found_map[v_label]["price"]):
-                    found_map[v_label] = {
-                        "store_name": store_name,
-                        "volume": v_label,
-                        "price": p_clean,
-                        "store_url": target_u,
-                    }
+                _register_ab_vol(v_fl, min(valid_p))
+
+        # 2Б. Прямой поиск фирменного шаблона строки таблицы Арома-Бутик (где тип и объём дублируются через запятую:
+        #     "парфюмерная вода, 50 мл, парфюмерная вода, 50 мл, 24.600 ₽" или "парфюмерная вода, 50 мл, -10% 3.690 ₽, 3.321 ₽")
+        #     Срабатывает даже если поисковик обрезал сниппет многоточием "..." сразу после "24.600 ₽" до слова "+984 бонуса"!
+        for m_table in re.finditer(
+            r"(?i)(?:парфюмерная\s+вода|туалетная\s+вода|духи|одеколон|экстракт)\s*,\s*(\d{1,3}(?:[.,]\d)?)\s*мл\s*,\s*([^;\n₽]{0,55}?)\b(\d{1,3}[.\s\xa0\u202f]\d{3}|\d{4,6})\s*(?:₽|руб\.?|р\.)(?:\s*,\s*(\d{1,3}[.\s\xa0\u202f]\d{3}|\d{4,6})\s*(?:₽|руб\.?|р\.))?(?!\s*Смотреть\s+все)",
+            sp_clean,
+        ):
+            v_fl = float(m_table.group(1).replace(",", "."))
+            mid_txt = (m_table.group(2) or "").lower()
+            after_txt = sp_clean[m_table.end() : m_table.end() + 35].lower()
+            if any(bw in mid_txt for bw in ab_bad_words) or "смотреть все" in after_txt or "выбрать" in after_txt:
+                continue
+            p1 = int(re.sub(r"\D", "", m_table.group(3)))
+            p2 = int(re.sub(r"\D", "", m_table.group(4))) if m_table.group(4) else p1
+            _register_ab_vol(v_fl, min(p1, p2))
 
         # 3. Из заголовка/мета-описания Арома-Бутик ("цены от 3570 р. за 100 мл", если минимальный объём >= 30 мл)
         for m_meta in re.finditer(
@@ -2633,16 +2709,24 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
 
         return list(found_map.values())
 
+    # Запросы специально нацелены на "парфюмерная вода, 50 мл, 2" / "50 мл, парфюмерная",
+    # чтобы поисковик выводил в сниппет именно строку оригинала (24.600 ₽), а не обрезал сниппет после строки "50 мл тестер"!
     volume_queries = [
-        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "50 мл" "В корзину"'),
+        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "50 мл, парфюмерная" OR "50 мл, туалетная" OR "50 мл, духи"'),
+        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "50 мл" "бонус"'),
+        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "100 мл, парфюмерная" OR "100 мл, туалетная" OR "100 мл, духи"'),
         quote_plus(f'site:aroma-butik.ru/product/{url_slug} "100 мл" "В корзину"'),
         quote_plus(f'site:aroma-butik.ru/product/{url_slug} "30 мл" OR "75 мл" "В корзину"'),
-        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "бонус"'),
     ]
 
     from urllib.parse import unquote as _unq
     collected_by_vol: dict[str, dict] = {}
-    for vq in volume_queries:
+    for q_idx, vq in enumerate(volume_queries):
+        # Если для 50 мл уже нашли в первом прицельном запросе — пропускаем резервный второй запрос по 50 мл
+        if q_idx == 1 and "50 мл" in collected_by_vol:
+            continue
+        if q_idx == 3 and "100 мл" in collected_by_vol:
+            continue
         for eng_name, engine_tpl in (
             ("yahoo", f"https://search.yahoo.com/search?p={vq}"),
             ("ddg", f"https://html.duckduckgo.com/html/?q={vq}"),
@@ -2652,14 +2736,14 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
         ):
             try:
                 await page.goto(engine_tpl, timeout=14000, wait_until="domcontentloaded")
-                await page.wait_for_timeout(900)
+                await page.wait_for_timeout(850)
                 s_html = await page.content()
                 decoded_html = _unq(s_html).lower()
                 if url_slug.lower() not in decoded_html and "aroma-butik.ru" not in decoded_html:
                     continue
                 s_offers = _parse_ab_snippets(s_html, product_url.split("?")[0])
                 if s_offers:
-                    print(f"    🔎 [{store_name}] Поисковик {eng_name} отдал: {[o['volume'] + '=' + str(o['price']) for o in s_offers]}")
+                    print(f"    🔎 [{store_name}] Поисковик {eng_name} (запрос #{q_idx+1}) отдал: {[o['volume'] + '=' + str(o['price']) for o in s_offers]}")
                     for off in s_offers:
                         v_k = off["volume"]
                         if v_k not in collected_by_vol or off["price"] < collected_by_vol[v_k]["price"]:
@@ -2791,8 +2875,13 @@ async def parse_aromabutik_or_orental(
                     if allowed_ml_set and v_label not in allowed_ml_set:
                         continue
                     collected_offers.append(ro)
-                if not collected_offers:
-                    collected_offers = await extract_orental_volume_pills_only(page, base_product_url)
+                pill_offers = await extract_orental_volume_pills_only(page, base_product_url)
+                seen_or_v = {o["volume"] for o in collected_offers}
+                for po in pill_offers:
+                    if po["volume"] not in seen_or_v:
+                        if not allowed_ml_set or po["volume"].lower().strip() in allowed_ml_set:
+                            seen_or_v.add(po["volume"])
+                            collected_offers.append(po)
             else:
                 # 1. Сначала запускаем живой DOM-парсер по видимым кнопкам «В корзину» / «Купить»
                 collected_offers = await extract_live_dom_multi_row_offers(
@@ -3769,7 +3858,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v53.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v54.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
