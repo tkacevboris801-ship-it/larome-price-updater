@@ -2663,11 +2663,16 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
 
         return list(found_map.values())
 
+    clean_bt = f"{brand} {title}".strip()
+    # ВАЖНО: Запросы БЕЗ оператора `site:` стоят ПЕРВЫМИ, потому что Yahoo, DuckDuckGo и Bing
+    # на запрос `"aroma-butik.ru/product/tom-ford-noir-de-noir" "50 мл" "100 мл"` отдают сниппет
+    # сразу с ОБОИМИ объёмами (50 мл = 24.600 ₽ и 100 мл = 34.100 ₽) и не режут выдачу капчей оператора site:!
     volume_queries = [
-        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "100 мл" "В корзину"'),
-        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "50 мл, парфюмерная"'),
-        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "50 мл" "В корзину"'),
-        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "бонус"'),
+        quote_plus(f'"aroma-butik.ru/product/{url_slug}" "50 мл" "100 мл"'),
+        quote_plus(f'"aroma-butik.ru" "{clean_bt}" "50 мл" "100 мл"'),
+        quote_plus(f'"aroma-butik.ru/product/{url_slug}" "50 мл" "В корзину"'),
+        quote_plus(f'"aroma-butik.ru/product/{url_slug}" "100 мл" "В корзину"'),
+        quote_plus(f'site:aroma-butik.ru/product/{url_slug} "В корзину"'),
     ]
 
     def _direct_http_fetch(u: str) -> str:
@@ -2684,35 +2689,36 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
 
     collected_by_vol: dict[str, dict] = {}
     for q_idx, vq in enumerate(volume_queries):
+        if "50 мл" in collected_by_vol and "100 мл" in collected_by_vol:
+            break
         if q_idx == 2 and "50 мл" in collected_by_vol:
             continue
-        if q_idx == 3 and ("50 мл" in collected_by_vol and "100 мл" in collected_by_vol):
+        if q_idx == 3 and "100 мл" in collected_by_vol:
             continue
         for eng_name, engine_tpl in (
             ("yahoo", f"https://search.yahoo.com/search?p={vq}"),
-            ("ddg_lite", f"https://lite.duckduckgo.com/lite/?q={vq}"),
             ("ddg_html", f"https://html.duckduckgo.com/html/?q={vq}"),
+            ("ddg_lite", f"https://lite.duckduckgo.com/lite/?q={vq}"),
             ("bing", f"https://www.bing.com/search?q={vq}"),
+            ("yandex", f"https://ya.ru/search/?text={vq}"),
             ("google", f"https://www.google.com/search?q={vq}&hl=ru"),
         ):
             s_html = ""
-            # Сначала пробуем быстрый прямой HTTP-запрос (мимо прокси и без капчи браузера!)
-            if eng_name in ("yahoo", "ddg_lite", "ddg_html", "bing"):
+            if eng_name in ("yahoo", "ddg_html", "ddg_lite", "bing"):
                 try:
                     s_html = await asyncio.to_thread(_direct_http_fetch, engine_tpl)
                 except Exception:
                     s_html = ""
-            # Если прямой HTTP не вернул сниппет — открываем во вкладке Playwright
-            if not s_html or (slug_lower not in _unq(s_html).lower() and "aroma-butik" not in _unq(s_html).lower()):
+            if not s_html or (slug_lower not in _unq(s_html).lower() and "aroma-butik" not in _unq(s_html).lower() and "арома-бутик" not in _unq(s_html).lower()):
                 try:
-                    await page.goto(engine_tpl, timeout=11000, wait_until="domcontentloaded")
-                    await page.wait_for_timeout(700)
+                    await page.goto(engine_tpl, timeout=12000, wait_until="domcontentloaded")
+                    await page.wait_for_timeout(850)
                     s_html = await page.content()
                 except Exception:
                     continue
 
             decoded_html = _unq(s_html).lower()
-            if slug_lower not in decoded_html and "aroma-butik.ru" not in decoded_html:
+            if slug_lower not in decoded_html and "aroma-butik" not in decoded_html and "арома-бутик" not in decoded_html:
                 continue
             s_offers = _parse_ab_snippets(s_html, product_url.split("?")[0])
             if s_offers:
@@ -3831,7 +3837,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v57.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v58.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
