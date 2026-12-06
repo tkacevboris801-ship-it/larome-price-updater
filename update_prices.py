@@ -2743,6 +2743,7 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
             b_slug_ab = b_slugs_for_ab[0] if b_slugs_for_ab else ""
             range_queries = []
             if b_slug_ab:
+                range_queries.append(quote_plus(f'site:aroma-butik.ru/brands/{b_slug_ab} "{title}"'))
                 range_queries.append(quote_plus(f'"aroma-butik.ru/brands/{b_slug_ab}" "{title}"'))
             range_queries.append(quote_plus(f'"aroma-butik.ru" "{clean_bt}" "Объёмы"'))
 
@@ -2782,14 +2783,14 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
                             p_max = int(re.sub(r"\D", "", m_rng.group(2)))
                             if 1500 <= p_max <= 180000:
                                 fresh_max_prices.append(p_max)
-                    if fresh_max_prices:
+                    if any(fp != max_vol_entry["price"] for fp in fresh_max_prices):
                         break
 
             if fresh_max_prices:
                 old_p = max_vol_entry["price"]
                 close_fresh = [fp for fp in fresh_max_prices if fp != old_p and abs(fp - old_p) / max(old_p, 1) <= 0.05]
                 if close_fresh:
-                    best_fresh = min(close_fresh, key=lambda fp: abs(fp - old_p))
+                    best_fresh = min(close_fresh)
                     print(f"    ✨ [{store_name}] Уточнена свежая цена {max_vol_entry['volume']} из каталога бренда: {old_p}₽ -> {best_fresh}₽")
                     max_vol_entry["price"] = best_fresh
         except Exception as e_rng:
@@ -3901,7 +3902,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v60.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v61.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
