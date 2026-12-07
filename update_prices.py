@@ -3707,9 +3707,9 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
             all_scraped_reviews.extend(l_reviews)
 
         # 5. Запись цен в БД
-        # Обязательно очищаем старые/ошибочные записи Арома-Бутика (например, вчерашние 75 мл = 4 300 ₽ из v54.0),
-        # чтобы в карточке НИКОГДА не залипали фантомные объёмы, если Арома-Бутик временно ответил 403!
-        stores_to_clean = list({off["store_name"] for off in found_offers} | set(confirmed_not_found_stores) | {"Арома-Бутик", "AllureParfum"})
+        # Очищаем в БД ТОЛЬКО те магазины, которые вернули новые цены (found_offers) или явно подтвердили отсутствие товара (confirmed_not_found_stores)!
+        # Если магазин временно словил таймаут/антибот (blocked_stores), его существующие цены в БД СОХРАНЯЮТСЯ и никогда не стираются!
+        stores_to_clean = list({off["store_name"] for off in found_offers} | set(confirmed_not_found_stores))
         for st_name in stores_to_clean:
             safe_db(
                 supabase.table("perfume_prices")
@@ -3900,7 +3900,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v65.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v66.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
