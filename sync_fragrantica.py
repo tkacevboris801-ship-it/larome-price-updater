@@ -1,3 +1,4 @@
+```python
 import argparse
 import asyncio
 import os
@@ -330,21 +331,67 @@ def clean_fragrantica_search_queries(brand: str, title: str) -> list[str]:
     return queries
 
 
-def normalize_tokens(text: str) -> list[str]:
-    clean = re.sub(r"[^a-zа-я0-9]+", " ", strip_accents(text).lower()).strip()
+def _merge_french_contractions(text: str) -> str:
+    """
+    Склеивает французские артикли с апострофом/подчёркиванием:
+    "L'Eau" / "l_eau" -> "leau", "L'Homme" -> "lhomme", "D'Orange" -> "dorange",
+    чтобы название "L'Eau Serge Lutens" никогда не теряло слово "L'Eau"!
+    """
+    s = strip_accents(text).lower()
+    s = re.sub(r"\b([ldj])['’`_]([a-zа-я]{2,})", r"\1\2", s)
+    return s
+
+
+def normalize_tokens(text: str, keep_eau_if_short: bool = False) -> list[str]:
+    clean = re.sub(r"[^a-zа-я0-9]+", " ", _merge_french_contractions(text)).strip()
     stop_words = {
-        "eau", "de", "parfum", "toilette", "cologne", "extrait", "edp", "edt",
+        "de", "parfum", "toilette", "cologne", "extrait", "edp", "edt",
         "edc", "парфюмерная", "туалетная", "вода", "духи", "одеколон", "для",
         "женщин", "мужчин", "унисекс", "women", "men", "unisex", "spray",
         "dr", "hos", "the", "of", "and", "la", "le", "les", "sur", "du", "des",
         "perfume", "water", "toilet", "extract", "limited", "edition", "collection",
-        "for", "pour", "homme", "femme", "aamp", "amp",
+        "for", "aamp", "amp", "aromo", "ru", "fragrance", "https", "http", "www",
+        "mist", "fragrant", "haze",
     }
+    if not keep_eau_if_short:
+        stop_words.add("eau")
     return [
         w for w in clean.split()
         if (len(w) >= 2 or w.isdigit() or w in ("iv", "v", "vi", "i", "ii", "iii"))
         and w not in stop_words
     ]
+
+
+def _extract_pure_title_tokens(brand: str, title: str) -> list[str]:
+    """
+    Извлекает ЧИСТЫЕ слова названия аромата БЕЗ слов бренда!
+    Например:
+    - brand="Serge Lutens", title="L'Eau Serge Lutens" -> ["leau"] (а не ["serge", "lutens"]!)
+    - brand="Tom Ford", title="Noir de Noir" -> ["noir", "noir"]
+    - brand="Chanel", title="Chance Eau Tendre" -> ["chance", "tendre"]
+    """
+    brand_set = set(normalize_tokens(brand))
+    b_alias = FRAGRANTICA_BRAND_ALIASES.get(brand.lower().strip(), "")
+    if b_alias:
+        brand_set.update(normalize_tokens(b_alias))
+
+    title_clean = re.sub(r"(?i)^hos\s+", "", title or "").strip()
+    # Удаляем концентрации целиком ("eau de parfum", "eau de toilette", "eau de cologne") ДО разбиения,
+    # чтобы одиночное "L'Eau" или "Eau" в названии сохранялось!
+    title_no_conc = re.sub(
+        r"(?i)\b(eau\s+de\s+parfum|eau\s+de\s+toilette|eau\s+de\s+cologne|extrait\s+de\s+parfum|parfum\s+intense|парфюмерная\s+вода|туалетная\s+вода|духи|одеколон|edp|edt|edc)\b",
+        " ",
+        title_clean,
+    )
+    raw_tokens = normalize_tokens(title_no_conc, keep_eau_if_short=True)
+    pure = [t for t in raw_tokens if t not in brand_set]
+    # Если после удаления бренда и стоп-слов ничего не осталось (например, аромат называется так же, как бренд, "Chanel №5" или "Serge Lutens"),
+    # берём исходные токены названия
+    if not pure:
+        pure = [t for t in normalize_tokens(title_clean, keep_eau_if_short=True) if t not in brand_set]
+    if not pure:
+        pure = normalize_tokens(title_clean, keep_eau_if_short=True)
+    return pure
 
 
 def score_perfume_card_match(
@@ -354,27 +401,66 @@ def score_perfume_card_match(
     ignore_brand_check: bool = False,
 ) -> float:
     """
-    Возвращает оценку совпадения карточки аромата (0.0 = не подходит, > 0.0 = подходит).
+    СТРОГАЯ оценка совпадения карточки аромата (0.0 = чужой аромат, > 0.0 = точное совпадение).
+    Исключает путаницу вроде:
+    - "L'Eau Serge Lutens" <-> "Serge Lutens Chergui"
+    - "Tom Ford Noir de Noir" <-> "Tom Ford Noir" / "Noir Pour Femme"
+    - "Chanel Chance" <-> "Chanel Chance Eau Tendre"
     """
-    cand_raw = unquote(candidate_title_or_url)
-    cand_raw = re.sub(r"-\d+(?:\.html|/|$)", " ", cand_raw, flags=re.I)
-    cand_norm = re.sub(r"[^a-zа-я0-9]+", " ", strip_accents(cand_raw).lower())
-    cand_words = set(cand_norm.split())
+    from collections import Counter as _Counter
 
-    # Защита от мистов для волос, дезодорантов, лосьонов и твёрдых духов, если мы ищем обычный парфюм
-    orig_lower = strip_accents(f"{brand} {title}").lower()
-    ancillary_markers = ("hair mist", "hair-mist", "body mist", "deodorant", "solid perfume", "solid-perfume", "after shave", "shower gel")
+    cand_raw = unquote(candidate_title_or_url or "")
+    # Выделяем URL-слаг, если передана ссылка Aromo
+    cand_url_slug = ""
+    m_slug = re.search(r"aromo\.ru/fragrance/([^/?#]+)", cand_raw, re.I)
+    if m_slug:
+        cand_url_slug = m_slug.group(1)
+        cand_url_slug = re.sub(r"-\d+$", "", cand_url_slug)
+        cand_url_slug = re.sub(
+            r"-(?:perfume-water|eau-de-parfum|toilet-water|eau-de-toilette|eau-de-cologne|perfume-extract|extrait-de-parfum|cologne|perfume|mist|fragrant-haze|fragrance-mist|solid-perfume|oil|deodorant)+",
+            "-",
+            cand_url_slug,
+            flags=re.I,
+        )
+
+    cand_clean_full = re.sub(r"-\d+(?:\.html|/|$)", " ", cand_raw, flags=re.I)
+    cand_merged = _merge_french_contractions(cand_clean_full)
+    cand_norm = re.sub(r"[^a-zа-я0-9]+", " ", cand_merged)
+    cand_word_list = cand_norm.split()
+    cand_words = set(cand_word_list)
+
+    # Защита от мистов, спреев для тела, дезодорантов, лосьонов и твёрдых духов, если мы ищем обычный парфюм
+    orig_lower = _merge_french_contractions(f"{brand} {title}")
+    ancillary_markers = (
+        "hair mist", "hair-mist", "body mist", "body-mist", "body spray", "body-spray",
+        "deodorant", "solid perfume", "solid-perfume", "after shave", "shower gel",
+        "fragrant-haze", "fragrance-mist",
+    )
     for anc in ancillary_markers:
         if anc not in orig_lower and anc in cand_raw.lower():
             return 0.0
     if "for gold apple" not in orig_lower and "for-gold-apple" in cand_raw.lower():
         return 0.0
 
-    title_clean = re.sub(r"(?i)^hos\s+", "", title).strip()
-    title_tokens = normalize_tokens(title_clean)
+    # 1. Извлекаем ЧИСТЫЕ слова названия БЕЗ бренда (для "L'Eau Serge Lutens" -> ["leau"])
+    title_tokens = _extract_pure_title_tokens(brand, title)
     if not title_tokens:
         return 0.0
 
+    # 2. Проверяем наличие бренда (если не внутри каталога этого же бренда)
+    brand_set = set(normalize_tokens(brand))
+    b_alias = FRAGRANTICA_BRAND_ALIASES.get(brand.lower().strip(), brand)
+    brand_set.update(normalize_tokens(b_alias))
+    for sl in get_brand_slug_candidates(brand):
+        brand_set.update(sl.split("-"))
+    brand_tokens = [bt for bt in brand_set if len(bt) >= 2]
+
+    if not ignore_brand_check and brand_tokens:
+        if not any(b in cand_words or b in cand_norm for b in brand_tokens):
+            return 0.0
+
+    # 3. ВСЕ ключевые слова чистого названия ОБЯЗАНЫ присутствовать в кандидате!
+    #    (больше никаких 1 из 2, из-за которых путались разные ароматы одного бренда!)
     matched_title = 0
     for t in title_tokens:
         if t in cand_words or (len(t) >= 4 and t in cand_norm):
@@ -382,40 +468,57 @@ def score_perfume_card_match(
         elif t.isdigit() and (str(int(t)) in cand_words or f"00{int(t)}" in cand_words):
             matched_title += 1
 
-    if len(title_tokens) == 1:
-        required_matches = 1
-    elif len(title_tokens) == 2:
-        required_matches = 1 if len(title_tokens[0]) >= 5 else 2
-    elif len(title_tokens) <= 4:
-        required_matches = 2
+    if len(title_tokens) <= 3:
+        required_matches = len(title_tokens)
     else:
-        required_matches = max(2, int(len(title_tokens) * 0.5))
+        required_matches = max(3, int(len(title_tokens) * 0.75))
 
     if matched_title < required_matches:
         return 0.0
 
-    if not ignore_brand_check:
-        b_alias = FRAGRANTICA_BRAND_ALIASES.get(brand.lower().strip(), brand)
-        brand_slugs = get_brand_slug_candidates(brand)
-        brand_tokens = list(set(normalize_tokens(brand) + normalize_tokens(b_alias)))
-        for sl in brand_slugs:
-            brand_tokens.extend(sl.split("-"))
-        brand_tokens = [bt for bt in set(brand_tokens) if len(bt) >= 2]
-        if brand_tokens:
-            matched_brand = sum(1 for b in brand_tokens if b in cand_words or b in cand_norm)
-            if matched_brand == 0:
+    # 4. Проверка кратности повторяющихся слов (например, "Noir de Noir" требует 2 раза "noir" в тексте ИЛИ в URL-слаге!)
+    title_counts = _Counter(title_tokens)
+    slug_tokens = normalize_tokens(cand_url_slug, keep_eau_if_short=True) if cand_url_slug else []
+    text_only_part = re.sub(r"https?://\S+", " ", cand_raw)
+    text_only_tokens = normalize_tokens(text_only_part, keep_eau_if_short=True)
+    for tok, req_c in title_counts.items():
+        if req_c >= 2:
+            c_slug = sum(1 for w in slug_tokens if w == tok)
+            c_txt = sum(1 for w in text_only_tokens if w == tok)
+            if max(c_slug, c_txt) < req_c:
                 return 0.0
 
-    strict_flankers = ["intense", "elixir", "absolu", "extreme", "sport", "cologne", "noir", "blanche", "rouge"]
+    # 5. ЖЁСТКАЯ проверка фланкеров и гендерных суффиксов
+    strict_flankers = [
+        "intense", "elixir", "absolu", "absolute", "extreme", "sport", "cologne",
+        "noir", "blanche", "rouge", "froide", "paille", "pour", "femme", "homme",
+        "tendre", "fraiche", "vive", "anthracite", "velvet", "nectar", "privee",
+    ]
+    orig_words_set = set(re.sub(r"[^a-zа-я0-9]+", " ", orig_lower).split())
+    cand_check_set = set(slug_tokens) if slug_tokens else cand_words
     for fm in strict_flankers:
-        if (fm in orig_lower.split()) != (fm in cand_words):
-            # Разрешаем несовпадение только если у карточки длинное составное название (5+ слов)
+        if (fm in orig_words_set) != (fm in cand_check_set):
             if len(title_tokens) < 5:
                 return 0.0
 
+    # 6. КЛЮЧЕВАЯ ЗАЩИТА ОТ ЛИШНИХ СЛОВ В URL-СЛАГЕ КАНДИДАТА:
+    #    Если мы ищем "L'Eau Serge Lutens" (pure=["leau"]), а кандидат — "serge-lutens-chergui" (extra=["chergui"]),
+    #    лишнее слово "chergui" немедленно даёт 0.0!
+    extra_slug_words = []
+    if slug_tokens:
+        allowed_slug = set(title_tokens) | brand_set | {"eau", "de", "la", "le", "les", "du", "des", "par", "et"}
+        extra_slug_words = [
+            w for w in slug_tokens
+            if w not in allowed_slug and not w.isdigit() and len(w) >= 2
+        ]
+        # Не допускаем лишних смысловых слов в названии карточки на Aromo.ru!
+        if len(extra_slug_words) >= 1 and len(title_tokens) <= 3:
+            return 0.0
+        if len(extra_slug_words) >= 2:
+            return 0.0
+
     ratio = matched_title / max(1, len(title_tokens))
-    # Бонус за более точное совпадение без лишних слов фланкеров
-    penalty = max(0, len(cand_words) - len(title_tokens) - 6) * 0.03
+    penalty = len(extra_slug_words) * 0.5
     return round(matched_title * 2.0 + ratio - penalty, 3)
 
 
@@ -755,10 +858,15 @@ async def fetch_exact_fragrantica_three_tier_pyramid(page, brand: str, title: st
 
                 # Ищем классическую формулу Fragrantica.ru:
                 # "Верхняя нота / Верхние ноты: X; средние ноты / ноты сердца: Y; базовые ноты / базовая нота: Z."
+                pure_t_toks = _extract_pure_title_tokens(brand, title)
                 for m_fr in re.finditer(
                     r"(?i)Верхн(?:яя\s+нота|ие\s+ноты)\s*[:\-—]\s*([^.;\n]{2,140}?)[;.]\s*(?:средн(?:ие\s+ноты|яя\s+нота)|ноты\s+сердца)\s*[:\-—]\s*([^.;\n]{2,180}?)[;.]\s*(?:базов(?:ые\s+ноты|ая\s+нота)|ноты\s+базы)\s*[:\-—]\s*([^.;\n]{2,180}?)(?:\.|;|$)",
                     s_txt,
                 ):
+                    ctx_before = _merge_french_contractions(s_txt[max(0, m_fr.start() - 220) : m_fr.start()])
+                    ctx_before_words = set(re.sub(r"[^a-zа-я0-9]+", " ", ctx_before).split())
+                    if pure_t_toks and not all(t in ctx_before_words or (len(t) >= 4 and t in ctx_before) for t in pure_t_toks):
+                        continue
                     top_l = _split_frag_notes(m_fr.group(1))
                     heart_l = _split_frag_notes(m_fr.group(2))
                     base_l = _split_frag_notes(m_fr.group(3))
@@ -1055,6 +1163,28 @@ def save_fragrantica_data_safely(
 
     if not new_reviews:
         return updated_pyramid, 0
+
+    # Очищаем предыдущие внешние отзывы Fragrantica именно для этого аромата перед записью свежих
+    # (чтобы исправленные карточки гарантированно заменили случайно попавшие чужие отзывы, не трогая отзывы пользователей Sillage!)
+    safe_db(
+        supabase.table("perfume_prices")
+        .delete()
+        .eq("perfume_id", perfume_id)
+        .eq("volume", "REVIEW")
+        .eq("store_name", "fragrantica")
+    )
+    try:
+        old_fr_revs = safe_db(
+            supabase.table("perfume_reviews")
+            .select("id")
+            .eq("perfume_id", perfume_id)
+            .ilike("comment", "[SRC:fragrantica|%")
+        )
+        old_fr_ids = [r["id"] for r in ((old_fr_revs.data if old_fr_revs and hasattr(old_fr_revs, "data") else []) or [])]
+        for i in range(0, len(old_fr_ids), 100):
+            safe_db(supabase.table("perfume_reviews").delete().in_("id", old_fr_ids[i : i + 100]))
+    except Exception:
+        pass
 
     existing_fps = set()
     try:
