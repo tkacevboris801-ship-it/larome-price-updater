@@ -1,0 +1,48 @@
+name: Sillage Official XML Feeds Sync (GoldApple, RiveGauche, Letual)
+
+on:
+  schedule:
+    # Автоматический ежедневный запуск в 05:00 UTC (08:00 по Москве — перед основным update_prices в 09:00)
+    # Проходит все 12 641 духов за 1–2 минуты на 1 сервере без прокси и без антибота!
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+    inputs:
+      search_query:
+        description: 'Быстрый тест 1 аромата (например: Kilian Angels Share On The Rocks). Оставь пустым для обновления всей базы!'
+        required: false
+        default: ''
+
+concurrency:
+  group: sillage-official-feeds-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-official-feeds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install supabase
+
+      - name: Run official XML/YML feeds sync
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          if [ -n "${{ github.event.inputs.search_query }}" ]; then
+            echo "🎯 Быстрый тест фидов по запросу: ${{ github.event.inputs.search_query }}"
+            python sync_feeds.py "${{ github.event.inputs.search_query }}"
+          else
+            echo "🚀 Полная синхронизация Золотого Яблока, Рив Гош и ЛЭТУАЛЬ из официальных фидов..."
+            python sync_feeds.py
+          fi
