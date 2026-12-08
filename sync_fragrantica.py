@@ -1,3 +1,4 @@
+```python
 import argparse
 import asyncio
 import os
@@ -970,6 +971,31 @@ def parse_aromo_pyramid_and_reviews(html_content: str) -> tuple[dict | None, lis
                 heart_notes = classified["heart_notes"]
                 base_notes = classified["base_notes"]
 
+    # Вариант Г1: прямой парсинг блока «Пирамида композиции ... Семейства» (работает всегда, даже если вкладка «Описание» свёрнута!)
+    if not (top_notes or heart_notes or base_notes):
+        m_pyr_blk = re.search(
+            r"(?i)Пирамида\s+композиции\s*[:.]?\s*(.{4,420}?)(?:\bСемейства\b|\bХарактеристики\s+запаха\b|\bОтзывы\b|$)",
+            flat_space_text,
+        )
+        if m_pyr_blk:
+            pyr_chunk = m_pyr_blk.group(1).strip()
+            # Если на Aromo уровни разделены точкой "·" (Верх · Сердце · База)
+            tiers = [t.strip() for t in re.split(r"\s*[·•]\s*", pyr_chunk) if t.strip()]
+            if len(tiers) == 3:
+                top_notes = split_and_sort_notes(tiers[0])
+                heart_notes = split_and_sort_notes(tiers[1])
+                base_notes = split_and_sort_notes(tiers[2])
+            elif len(tiers) == 2:
+                top_notes = split_and_sort_notes(tiers[0])
+                base_notes = split_and_sort_notes(tiers[1])
+            else:
+                flat_list = split_and_sort_notes(pyr_chunk.replace(";", ","))
+                if flat_list:
+                    classified = classify_flat_notes_into_three_tiers(flat_list)
+                    top_notes = classified["top_notes"]
+                    heart_notes = classified["heart_notes"]
+                    base_notes = classified["base_notes"]
+
     # Вариант Г: если текстового описания нет, собираем ноты напрямую из блока голосования ("Основные ноты")
     if not (top_notes or heart_notes or base_notes) and note_votes:
         voted_notes_sorted = [
@@ -1397,7 +1423,7 @@ async def sync_worker(worker_id: int, queue: asyncio.Queue, context, total_count
 
             print(
                 f"✅ [{idx}/{total_count}] {brand} — {title} -> "
-                f"Пирамида ({notes_summary}) | Отзывов найдено: {len(reviews)} (новых: +{added_revs})"
+                f"Пирамида ({notes_summary}) | Отзывов: {len(reviews)} (+{added_revs}) | URL: {enc_url}"
             )
         except Exception as e:
             print(f"⚠️ [{idx}/{total_count}] Пропуск {brand} — {title}: {e}")
@@ -1463,7 +1489,7 @@ async def main():
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
-            headless=args.headless or (sys.platform != "win32"),
+            headless=args.headless,
             args=[
                 "--disable-blink-features=AutomationControlled",
                 "--disable-dev-shm-usage",
