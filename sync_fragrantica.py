@@ -938,10 +938,13 @@ async def find_encyclopedia_perfume_url(page, brand: str, title: str) -> str | N
 def parse_fragrantica_pyramid_from_html(html_content: str) -> dict | None:
     """
     Извлекает ТОЧНУЮ 1-в-1 3-уровневую пирамиду со страницы Fragrantica.ru:
-    1) Сначала из визуального блока #pyramid (Верхние ноты / Средние ноты / Базовые ноты) —
-       ровно те же ноты и в том же порядке, что отображаются на сайте Fragrantica.ru!
-    2) Если блок #pyramid отсутствует в DOM, извлекает из официального текстового описания
-       ("Верхние ноты: ...; средние ноты: ...; базовые ноты: ...").
+    1) Обходит визуальный блок #pyramid в строгом порядке документа (поддерживает и старую вёрстку h4,
+       и новую вёрстку div/span/p с заголовками «Верхние ноты», «Средние ноты», «Базовые ноты») —
+       раскладывает каждую ноту СТРОГО в тот же ярус и в том же порядке, что на сайте Fragrantica.ru!
+    2) Если ярусы не найдены в #pyramid, читает официальное текстовое описание Fragrantica.ru
+       («Верхние ноты: ...; средние ноты: ...; базовые ноты: ...»).
+    3) И только если аромат на самой Fragrantica действительно одноуровневый (без разделения на ярусы),
+       использует классификатор.
     """
     if not html_content:
         return None
@@ -957,77 +960,72 @@ def parse_fragrantica_pyramid_from_html(html_content: str) -> dict | None:
                 out.append(cn)
         return out
 
-    # Способ 1: прямой разбор блока #pyramid (1-в-1 с визуальной пирамидой Fragrantica.ru)
+    def _detect_tier_label(text: str) -> str | None:
+        t = re.sub(r"\s+", " ", (text or "")).strip(" :.-—").lower()
+        if not t or len(t) > 32:
+            return None
+        if t in ("верхние ноты", "верхняя нота", "top notes", "top note"):
+            return "top"
+        if t in ("средние ноты", "средняя нота", "ноты сердца", "нота сердца", "middle notes", "heart notes"):
+            return "heart"
+        if t in ("базовые ноты", "базовая нота", "ноты базы", "base notes", "base note"):
+            return "base"
+        return None
+
+    def _extract_note_from_link(a_el) -> str:
+        # 1. Текст внутри самой ссылки <a>
+        cand_txt = a_el.get_text(" ", strip=True)
+        # 2. Если внутри <a> только картинка/иконка, берём текст родительской карточки ноты
+        if not cand_txt and a_el.parent:
+            # Берём текст родителя, только если он короткий (название 1 ноты, а не весь блок)
+            parent_txt = a_el.parent.get_text(" ", strip=True)
+            if len(parent_txt) <= 48:
+                cand_txt = parent_txt
+        # 3. Если есть alt у картинки внутри <a>
+        if not cand_txt:
+            img = a_el.find("img")
+            if img and img.get("alt"):
+                cand_txt = img.get("alt")
+        return clean_note_name(cand_txt)
+
     pyr_root = soup.find(id="pyramid")
     if pyr_root:
-        top_notes: list[str] = []
-        heart_notes: list[str] = []
-        base_notes: list[str] = []
+        tiers: dict[str, list[str]] = {"top": [], "heart": [], "base": []}
+        current_tier: str | None = None
+        seen_tiers: set[str] = set()
 
-        # На Fragrantica.ru внутри #pyramid идут заголовки h4 ("Верхние ноты", "Средние ноты", "Базовые ноты")
-        # и сразу за каждым заголовком — div со ссылками/карточками нот (<a href="/notes/..."> или <div><a .../>Название</div>).
-        tier_headers = pyr_root.find_all(["h4", "h3", "div"])
-        current_tier = None
-        found_tiered_dom = False
-
-        # Обходим элементы в порядке документа внутри #pyramid
-        for h in pyr_root.find_all(["h4", "h3"]):
-            h_txt = re.sub(r"\s+", " ", h.get_text(" ", strip=True)).lower()
-            target_list = None
-            if "верхн" in h_txt and "нот" in h_txt:
-                target_list = top_notes
-            elif ("средн" in h_txt or "сердц" in h_txt) and "нот" in h_txt:
-                target_list = heart_notes
-            elif "базов" in h_txt and "нот" in h_txt:
-                target_list = base_notes
-            if target_list is None:
+        # Обходим все теги внутри #pyramid строго в порядке документа:
+        # как только встречаем заголовок яруса (в любом теге: h4, h3, div, span, p, b, strong),
+        # переключаем current_tier; все встреченные далее ссылки /notes/ кладём ровно в этот ярус!
+        for el in pyr_root.find_all(True):
+            tag_name = el.name
+            if tag_name == "a":
+                href = el.get("href") or ""
+                if "/notes/" in href and current_tier is not None:
+                    cn = _extract_note_from_link(el)
+                    if cn and cn not in tiers[current_tier]:
+                        tiers[current_tier].append(cn)
                 continue
 
-            found_tiered_dom = True
-            # Собираем ноты из следующего соседнего контейнера после h4
-            sib = h.find_next_sibling()
-            if sib:
-                # Внутри контейнера каждая нота — отдельный блок со ссылкой на /notes/
-                note_links = sib.select('a[href*="/notes/"]')
-                if note_links:
-                    for a_el in note_links:
-                        # Текст может лежать внутри <a> или в соседнем текстовом узле родительского div
-                        cand_txt = a_el.get_text(" ", strip=True)
-                        if not cand_txt and a_el.parent:
-                            cand_txt = a_el.parent.get_text(" ", strip=True)
-                        cn = clean_note_name(cand_txt)
-                        if cn and cn not in target_list:
-                            target_list.append(cn)
-                else:
-                    # Фолбэк: текстовые строки внутри контейнера уровня
-                    for line in sib.get_text("\n", strip=True).split("\n"):
-                        cn = clean_note_name(line)
-                        if cn and cn not in target_list:
-                            target_list.append(cn)
+            if tag_name in ("h2", "h3", "h4", "h5", "div", "span", "p", "b", "strong"):
+                # Проверяем, что элемент — именно листовой/короткий заголовок яруса (без вложенных ссылок /notes/)
+                if el.find("a", href=re.compile(r"/notes/")):
+                    continue
+                direct_txt = el.get_text(" ", strip=True)
+                detected = _detect_tier_label(direct_txt)
+                if detected:
+                    current_tier = detected
+                    seen_tiers.add(detected)
 
-        if found_tiered_dom and (top_notes or heart_notes or base_notes):
+        if seen_tiers and (tiers["top"] or tiers["heart"] or tiers["base"]):
             return {
-                "top_notes": top_notes[:12],
-                "heart_notes": heart_notes[:12],
-                "base_notes": base_notes[:12],
+                "top_notes": tiers["top"][:15],
+                "heart_notes": tiers["heart"][:15],
+                "base_notes": tiers["base"][:15],
             }
 
-        # Фолбэк внутри #pyramid: если пирамида одноуровневая (без деления на Верх/Сердце/База)
-        flat_links = pyr_root.select('a[href*="/notes/"]')
-        if flat_links:
-            flat_notes: list[str] = []
-            for a_el in flat_links:
-                cand_txt = a_el.get_text(" ", strip=True)
-                if not cand_txt and a_el.parent:
-                    cand_txt = a_el.parent.get_text(" ", strip=True)
-                cn = clean_note_name(cand_txt)
-                if cn and cn not in flat_notes:
-                    flat_notes.append(cn)
-            if flat_notes:
-                return classify_flat_notes_into_three_tiers(flat_notes)
-
-    # Способ 2: официальное описание Fragrantica.ru на странице
-    # "Верхние ноты: X; средние ноты: Y; базовые ноты: Z."
+    # Способ 2: официальное 3-уровневое описание Fragrantica.ru на странице
+    # (проверяем ДО плоского фолбэка, чтобы никогда не угадывать ярусы, если они явно указаны в тексте!)
     full_txt = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
     m_fr = re.search(
         r"(?i)Верхн(?:яя\s+нота|ие\s+ноты)\s*[:\-—]\s*([^.;\n]{2,320}?)[;.]\s*"
@@ -1041,13 +1039,24 @@ def parse_fragrantica_pyramid_from_html(html_content: str) -> dict | None:
         base_l = _split_frag_notes(m_fr.group(3))
         if top_l and (heart_l or base_l):
             return {
-                "top_notes": top_l[:12],
-                "heart_notes": heart_l[:12],
-                "base_notes": base_l[:12],
+                "top_notes": top_l[:15],
+                "heart_notes": heart_l[:15],
+                "base_notes": base_l[:15],
             }
 
-    return None
+    # Способ 3: действительно одноуровневая пирамида на Fragrantica (без деления на ярусы)
+    if pyr_root:
+        flat_links = pyr_root.select('a[href*="/notes/"]')
+        if flat_links:
+            flat_notes: list[str] = []
+            for a_el in flat_links:
+                cn = _extract_note_from_link(a_el)
+                if cn and cn not in flat_notes:
+                    flat_notes.append(cn)
+            if flat_notes:
+                return classify_flat_notes_into_three_tiers(flat_notes)
 
+    return None
 
 async def get_or_load_fragrantica_brand_links(page, brand: str) -> list[dict]:
     global FRAGRANTICA_RATE_LIMITED_UNTIL
