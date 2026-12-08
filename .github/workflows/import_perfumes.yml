@@ -2,8 +2,9 @@ name: Weekly Import New Perfumes
 
 on:
   schedule:
-    # Запускается автоматически 1 раз в неделю — каждое воскресенье в 03:00 UTC (06:00 по Москве)
-    - cron: '0 3 * * 2,5'
+    # Запускается автоматически 2 раза в неделю — во вторник и пятницу в 00:00 UTC (03:00 по Москве),
+    # чтобы новинки успели добавиться в БД до утренней связки: Fragrantica (06:30), фиды (08:00) и update_prices (10:00)
+    - cron: '0 0 * * 2,5'
   workflow_dispatch:
     inputs:
       target_limit:
@@ -23,10 +24,14 @@ on:
         required: false
         default: '40'
 
+concurrency:
+  group: sillage-weekly-import-new-perfumes
+  cancel-in-progress: false
+
 jobs:
   import-new-perfumes:
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 180
 
     steps:
       - name: Checkout repository
@@ -39,6 +44,7 @@ jobs:
 
       - name: Install dependencies and Chromium
         run: |
+          pip install --upgrade pip
           pip install supabase playwright beautifulsoup4 python-dotenv
           playwright install --with-deps chromium
 
@@ -48,8 +54,9 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           RU_PROXY: ${{ secrets.RU_PROXY }}
         run: |
-          TARGET=${{ github.event.inputs.target_limit || 300 }}
-          STORE=${{ github.event.inputs.store || 'all' }}
-          START_PAGE=${{ github.event.inputs.start_page || 1 }}
-          MAX_PAGES=${{ github.event.inputs.max_pages || 40 }}
-          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python import_new_perfumes.py --target $TARGET --store $STORE --start-page $START_PAGE --max-pages $MAX_PAGES
+          TARGET="${{ github.event.inputs.target_limit || '300' }}"
+          STORE="${{ github.event.inputs.store || 'all' }}"
+          START_PAGE="${{ github.event.inputs.start_page || '1' }}"
+          MAX_PAGES="${{ github.event.inputs.max_pages || '40' }}"
+          echo "🆕 Импорт новинок (вт/пт): target=$TARGET, store=$STORE, start_page=$START_PAGE, max_pages=$MAX_PAGES"
+          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python import_new_perfumes.py --target "$TARGET" --store "$STORE" --start-page "$START_PAGE" --max-pages "$MAX_PAGES"
