@@ -2786,7 +2786,7 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
                             fresh_max_prices.append(p_max)
                 if fresh_max_prices:
                     old_p = max_vol_entry["price"]
-                    close_fresh = [fp for fp in fresh_max_prices if fp != old_p and abs(fp - old_p) / max(old_p, 1) <= 0.05]
+                    close_fresh = [fp for fp in fresh_max_prices if fp != old_p and abs(fp - old_p) / max(old_p, 1) <= 0.25]
                     if close_fresh:
                         best_fresh = min(close_fresh)
                         print(f"    ✨ [{store_name}] Уточнена свежая цена {max_vol_entry['volume']} из каталога бренда: {old_p}₽ -> {best_fresh}₽")
@@ -3613,98 +3613,102 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
             # Короткая пауза 0.6 сек между магазинами, чтобы прокси-сервер успевал закрывать сокеты
             await asyncio.sleep(0.6)
 
-        # 3. Рив Гош
-        rg_store = {
-            "name": "Рив Гош",
-            "base": "https://rivegauche.ru",
-            "search_url": f"https://rivegauche.ru/search?text={encoded_plus}",
-            "card_sel": 'product-item, [class*="product-card"], [class*="product-item"], article',
-        }
-        if is_store_on_cooldown("rivegauche"):
-            rg_status, rg_offers, rg_pyramid, rg_reviews = STATUS_BLOCKED, [], None, []
-        else:
-            rg_status, rg_offers, rg_pyramid, rg_reviews = await parse_rivegauche_or_letu_v21(
-                page, rg_store, brand, title, known_urls.get("Рив Гош"), target_conc=target_conc
-            )
-            if rg_status == STATUS_NOT_FOUND and known_urls.get("Рив Гош"):
+        # 3–5. Рив Гош, Золотое Яблоко и Л'Этуаль теперь обновляются через официальные XML-фиды (sync_feeds.py в 08:00 МСК),
+        # поэтому в update_prices.py пропускаем их браузерный парсинг — это исключает конфликты и ускоряет прогон в 3 раза!
+        if os.environ.get('ENABLE_BROWSER_FEED_STORES', '0') == '1':
+            # 3. Рив Гош
+            rg_store = {
+                "name": "Рив Гош",
+                "base": "https://rivegauche.ru",
+                "search_url": f"https://rivegauche.ru/search?text={encoded_plus}",
+                "card_sel": 'product-item, [class*="product-card"], [class*="product-item"], article',
+            }
+            if is_store_on_cooldown("rivegauche"):
+                rg_status, rg_offers, rg_pyramid, rg_reviews = STATUS_BLOCKED, [], None, []
+            else:
                 rg_status, rg_offers, rg_pyramid, rg_reviews = await parse_rivegauche_or_letu_v21(
-                    page, rg_store, brand, title, None, target_conc=target_conc
+                    page, rg_store, brand, title, known_urls.get("Рив Гош"), target_conc=target_conc
                 )
-            record_store_status("rivegauche", rg_status)
+                if rg_status == STATUS_NOT_FOUND and known_urls.get("Рив Гош"):
+                    rg_status, rg_offers, rg_pyramid, rg_reviews = await parse_rivegauche_or_letu_v21(
+                        page, rg_store, brand, title, None, target_conc=target_conc
+                    )
+                record_store_status("rivegauche", rg_status)
 
-        if rg_status == STATUS_FOUND:
-            found_offers.extend(rg_offers)
-        elif rg_status == STATUS_NOT_FOUND:
-            confirmed_not_found_stores.append("Рив Гош")
-        else:
-            blocked_stores.append("Рив Гош")
+            if rg_status == STATUS_FOUND:
+                found_offers.extend(rg_offers)
+            elif rg_status == STATUS_NOT_FOUND:
+                confirmed_not_found_stores.append("Рив Гош")
+            else:
+                blocked_stores.append("Рив Гош")
 
-        if rg_pyramid and not best_pyramid:
-            best_pyramid = rg_pyramid
-        if rg_reviews:
-            all_scraped_reviews.extend(rg_reviews)
+            if rg_pyramid and not best_pyramid:
+                best_pyramid = rg_pyramid
+            if rg_reviews:
+                all_scraped_reviews.extend(rg_reviews)
 
-        if low_cpu:
-            await asyncio.sleep(0.4)
+            if low_cpu:
+                await asyncio.sleep(0.4)
 
-        # 4. Золотое Яблоко
-        if is_store_on_cooldown("goldapple"):
-            ga_status, ga_offers, ga_pyramid, ga_reviews = STATUS_BLOCKED, [], None, []
-        else:
-            ga_status, ga_offers, ga_pyramid, ga_reviews = await parse_goldapple_v28(
-                page, brand, title, encoded_pct, known_urls.get("Золотое Яблоко"), target_conc=target_conc
-            )
-            if ga_status == STATUS_NOT_FOUND and known_urls.get("Золотое Яблоко"):
+            # 4. Золотое Яблоко
+            if is_store_on_cooldown("goldapple"):
+                ga_status, ga_offers, ga_pyramid, ga_reviews = STATUS_BLOCKED, [], None, []
+            else:
                 ga_status, ga_offers, ga_pyramid, ga_reviews = await parse_goldapple_v28(
-                    page, brand, title, encoded_pct, None, target_conc=target_conc
+                    page, brand, title, encoded_pct, known_urls.get("Золотое Яблоко"), target_conc=target_conc
                 )
-            record_store_status("goldapple", ga_status)
+                if ga_status == STATUS_NOT_FOUND and known_urls.get("Золотое Яблоко"):
+                    ga_status, ga_offers, ga_pyramid, ga_reviews = await parse_goldapple_v28(
+                        page, brand, title, encoded_pct, None, target_conc=target_conc
+                    )
+                record_store_status("goldapple", ga_status)
 
-        if ga_status == STATUS_FOUND:
-            found_offers.extend(ga_offers)
-        elif ga_status == STATUS_NOT_FOUND:
-            confirmed_not_found_stores.append("Золотое Яблоко")
-        else:
-            blocked_stores.append("Золотое Яблоко")
+            if ga_status == STATUS_FOUND:
+                found_offers.extend(ga_offers)
+            elif ga_status == STATUS_NOT_FOUND:
+                confirmed_not_found_stores.append("Золотое Яблоко")
+            else:
+                blocked_stores.append("Золотое Яблоко")
 
-        if ga_pyramid and not best_pyramid:
-            best_pyramid = ga_pyramid
-        if ga_reviews:
-            all_scraped_reviews.extend(ga_reviews)
+            if ga_pyramid and not best_pyramid:
+                best_pyramid = ga_pyramid
+            if ga_reviews:
+                all_scraped_reviews.extend(ga_reviews)
 
-        if low_cpu:
-            await asyncio.sleep(0.4)
+            if low_cpu:
+                await asyncio.sleep(0.4)
 
-        # 5. Л'Этуаль
-        letu_store = {
-            "name": "Л'Этуаль",
-            "base": "https://www.letu.ru",
-            "search_url": f"https://www.letu.ru/search?Dy=1&Ntt={encoded_pct}",
-            "card_sel": '[data-at-product-tile], [class*="product-tile"], [class*="product-card"], article',
-        }
-        if is_store_on_cooldown("letoile"):
-            l_status, l_offers, l_pyramid, l_reviews = STATUS_BLOCKED, [], None, []
-        else:
-            l_status, l_offers, l_pyramid, l_reviews = await parse_rivegauche_or_letu_v21(
-                page, letu_store, brand, title, known_urls.get("Л'Этуаль"), target_conc=target_conc
-            )
-            if l_status == STATUS_NOT_FOUND and known_urls.get("Л'Этуаль"):
+            # 5. Л'Этуаль
+            letu_store = {
+                "name": "Л'Этуаль",
+                "base": "https://www.letu.ru",
+                "search_url": f"https://www.letu.ru/search?Dy=1&Ntt={encoded_pct}",
+                "card_sel": '[data-at-product-tile], [class*="product-tile"], [class*="product-card"], article',
+            }
+            if is_store_on_cooldown("letoile"):
+                l_status, l_offers, l_pyramid, l_reviews = STATUS_BLOCKED, [], None, []
+            else:
                 l_status, l_offers, l_pyramid, l_reviews = await parse_rivegauche_or_letu_v21(
-                    page, letu_store, brand, title, None, target_conc=target_conc
+                    page, letu_store, brand, title, known_urls.get("Л'Этуаль"), target_conc=target_conc
                 )
-            record_store_status("letoile", l_status)
+                if l_status == STATUS_NOT_FOUND and known_urls.get("Л'Этуаль"):
+                    l_status, l_offers, l_pyramid, l_reviews = await parse_rivegauche_or_letu_v21(
+                        page, letu_store, brand, title, None, target_conc=target_conc
+                    )
+                record_store_status("letoile", l_status)
 
-        if l_status == STATUS_FOUND:
-            found_offers.extend(l_offers)
-        elif l_status == STATUS_NOT_FOUND:
-            confirmed_not_found_stores.append("Л'Этуаль")
-        else:
-            blocked_stores.append("Л'Этуаль")
+            if l_status == STATUS_FOUND:
+                found_offers.extend(l_offers)
+            elif l_status == STATUS_NOT_FOUND:
+                confirmed_not_found_stores.append("Л'Этуаль")
+            else:
+                blocked_stores.append("Л'Этуаль")
 
-        if l_pyramid and not best_pyramid:
-            best_pyramid = l_pyramid
-        if l_reviews:
-            all_scraped_reviews.extend(l_reviews)
+            if l_pyramid and not best_pyramid:
+                best_pyramid = l_pyramid
+            if l_reviews:
+                all_scraped_reviews.extend(l_reviews)
+
 
         # 5. Запись цен в БД
         # Очищаем в БД ТОЛЬКО те магазины, которые вернули новые цены (found_offers) или явно подтвердили отсутствие товара (confirmed_not_found_stores)!
@@ -3810,39 +3814,44 @@ def set_low_process_priority():
 
 def parse_playwright_proxy(raw_proxy: str | None) -> dict | None:
     """
-    Извлекает чистый IP:PORT и логин/пароль регулярным выражением (даже если в GitHub Secrets
-    случайно попали квадратные скобки Markdown [http://...](...) или кавычки).
+    Извлекает схему (http/socks5), HOST:PORT (IP или домен резидентского прокси) и логин/пароль
+    (поддерживает форматы http://user:pass@host:port, socks5://user:pass@host:port, host:port:user:pass и host:port).
     """
     if not raw_proxy:
         return None
-    s = str(raw_proxy).strip()
+    s = str(raw_proxy).strip().strip('"').strip("'")
     if not s:
         return None
+
+    scheme = "socks5" if s.lower().startswith("socks5://") else "http"
+    s_clean = re.sub(r"^(?:https?|socks5h?)://", "", s, flags=re.I)
+    # Если строка попала из Markdown [url](url), берём чистую часть
+    s_clean = s_clean.split("](")[0].strip("[]() ")
 
     username = None
     password = None
     host_port = None
 
-    # Вариант 1: user:pass@ip:port
-    m_auth = re.search(r"([A-Za-z0-9_.-]+):([A-Za-z0-9_.-]+)@(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})", s)
+    # Вариант 1: user:pass@host:port (поддерживает и IP, и доменные имена резидентских шлюзов)
+    m_auth = re.search(r"([^:@\s]+):([^@\s]+)@([A-Za-z0-9.-]+:\d{2,5})", s_clean)
     if m_auth:
         username, password, host_port = m_auth.group(1), m_auth.group(2), m_auth.group(3)
     else:
-        # Вариант 2: ip:port:user:pass
-        m_colon = re.search(r"(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}):([A-Za-z0-9_.-]+):([A-Za-z0-9_.-]+)", s)
+        # Вариант 2: host:port:user:pass
+        m_colon = re.search(r"([A-Za-z0-9.-]+:\d{2,5}):([^:\s]+):([^:\s]+)", s_clean)
         if m_colon:
             host_port, username, password = m_colon.group(1), m_colon.group(2), m_colon.group(3)
         else:
-            # Вариант 3: просто ip:port
-            m_ip = re.search(r"(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})", s)
-            if m_ip:
-                host_port = m_ip.group(1)
+            # Вариант 3: просто host:port
+            m_hp = re.search(r"([A-Za-z0-9.-]+:\d{2,5})", s_clean)
+            if m_hp:
+                host_port = m_hp.group(1)
 
     if not host_port:
         return None
 
     cfg = {
-        "server": f"http://{host_port}",
+        "server": f"{scheme}://{host_port}",
         "bypass": "randewoo.ru,*.randewoo.ru,orental.ru,*.orental.ru,r.jina.ai,api.codetabs.com,api.allorigins.win,corsproxy.io,*.google.com,search.yahoo.com,*.duckduckgo.com,*.bing.com,*.supabase.co",
     }
     if username and password:
@@ -3900,7 +3909,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v66.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v67.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
