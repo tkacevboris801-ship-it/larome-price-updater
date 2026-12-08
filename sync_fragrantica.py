@@ -106,7 +106,7 @@ def parse_playwright_proxy(raw_proxy: str | None) -> dict | None:
 
     cfg = {
         "server": f"http://{host_port}",
-        "bypass": "aromo.ru,*.aromo.ru,*.supabase.co,*.google.com,search.yahoo.com,*.bing.com,*.duckduckgo.com",
+        "bypass": "fragrantica.ru,*.fragrantica.ru,aromo.ru,*.aromo.ru,*.supabase.co,*.google.com,search.yahoo.com,*.bing.com,*.duckduckgo.com",
     }
     if username and password:
         cfg["username"] = username
@@ -260,6 +260,99 @@ AROMO_BRAND_SLUGS = {
 BRAND_CATALOG_CACHE: dict[str, list[dict]] = {}
 BRAND_CATALOG_LOCKS: dict[str, asyncio.Lock] = {}
 
+FRAGRANTICA_BRAND_CATALOG_CACHE: dict[str, list[dict]] = {}
+FRAGRANTICA_BRAND_CATALOG_LOCKS: dict[str, asyncio.Lock] = {}
+FRAGRANTICA_RATE_LIMITED_UNTIL: float = 0.0
+
+FRAGRANTICA_DESIGNER_SLUGS = {
+    "kilian": ["By-Kilian", "Kilian"],
+    "by kilian": ["By-Kilian", "Kilian"],
+    "kilian paris": ["By-Kilian", "Kilian"],
+    "dior": ["Dior", "Christian-Dior"],
+    "christian dior": ["Dior", "Christian-Dior"],
+    "francis kurkdjian": ["Maison-Francis-Kurkdjian"],
+    "maison francis kurkdjian": ["Maison-Francis-Kurkdjian"],
+    "mfk": ["Maison-Francis-Kurkdjian"],
+    "dr. gritti": ["Gritti"],
+    "dr gritti": ["Gritti"],
+    "gritti": ["Gritti"],
+    "dolce & gabbana": ["Dolce-Gabbana"],
+    "dolce gabbana": ["Dolce-Gabbana"],
+    "alexandre j.": ["Alexandre-J"],
+    "alexandre j": ["Alexandre-J"],
+    "alexandre.j": ["Alexandre-J"],
+    "maison margiela": ["Maison-Martin-Margiela"],
+    "maison martin margiela": ["Maison-Martin-Margiela"],
+    "thierry mugler": ["Mugler"],
+    "mugler": ["Mugler"],
+    "paco rabanne": ["Paco-Rabanne", "Rabanne"],
+    "rabanne": ["Paco-Rabanne", "Rabanne"],
+    "jo malone": ["Jo-Malone-London"],
+    "jo malone london": ["Jo-Malone-London"],
+    "initio": ["Initio-Parfums-Prives"],
+    "initio parfums prives": ["Initio-Parfums-Prives"],
+    "stephane humbert lucas": ["Stephane-Humbert-Lucas-777"],
+    "stephane humbert lucas 777": ["Stephane-Humbert-Lucas-777"],
+    "roja dove": ["Roja-Dove"],
+    "roja parfums": ["Roja-Dove"],
+    "frederic malle": ["Frederic-Malle"],
+    "editions de parfums frederic malle": ["Frederic-Malle"],
+    "lattafa": ["Lattafa-Perfumes"],
+    "lattafa perfumes": ["Lattafa-Perfumes"],
+    "bulgari": ["Bvlgari"],
+    "bvlgari": ["Bvlgari"],
+    "penhaligon's": ["Penhaligon-s"],
+    "penhaligons": ["Penhaligon-s"],
+    "l'artisan parfumeur": ["L-Artisan-Parfumeur"],
+    "etat libre d'orange": ["Etat-Libre-d-Orange"],
+    "liquides imaginaires": ["Les-Liquides-Imaginaires"],
+    "les liquides imaginaires": ["Les-Liquides-Imaginaires"],
+    "widian": ["WIDIAN", "AJ-Arabia"],
+    "aj arabia": ["WIDIAN", "AJ-Arabia"],
+    "widian aj arabia": ["WIDIAN", "AJ-Arabia"],
+    "memo": ["Memo-Paris"],
+    "memo paris": ["Memo-Paris"],
+    "zoologist": ["Zoologist-Perfumes"],
+    "zoologist perfumes": ["Zoologist-Perfumes"],
+    "nicolai": ["Nicolai-Parfumeur-Createur"],
+    "parfums de nicolai": ["Nicolai-Parfumeur-Createur"],
+    "designer shaik": ["Shaik"],
+    "shaik": ["Shaik"],
+}
+
+
+def get_fragrantica_designer_slugs(brand: str) -> list[str]:
+    b_raw = strip_accents(brand or "").strip()
+    b_low = b_raw.lower()
+    candidates: list[str] = []
+    if b_low in FRAGRANTICA_DESIGNER_SLUGS:
+        candidates.extend(FRAGRANTICA_DESIGNER_SLUGS[b_low])
+    b_no_dots = re.sub(r"[.'`’\"()]+", "", b_low).strip()
+    if b_no_dots in FRAGRANTICA_DESIGNER_SLUGS:
+        for s in FRAGRANTICA_DESIGNER_SLUGS[b_no_dots]:
+            if s not in candidates:
+                candidates.append(s)
+
+    # Стандартный формат Fragrantica: "Tom Ford" -> "Tom-Ford", "By Kilian" -> "By-Kilian"
+    parts = [p for p in re.split(r"[^A-Za-z0-9]+", b_raw) if p]
+    if parts:
+        title_slug = "-".join(p[0].upper() + p[1:] if len(p) > 1 else p.upper() for p in parts)
+        if title_slug not in candidates:
+            candidates.append(title_slug)
+        raw_slug = "-".join(parts)
+        if raw_slug not in candidates:
+            candidates.append(raw_slug)
+
+    alias = FRAGRANTICA_BRAND_ALIASES.get(b_low)
+    if alias:
+        a_parts = [p for p in re.split(r"[^A-Za-z0-9]+", strip_accents(alias)) if p]
+        if a_parts:
+            a_slug = "-".join(p[0].upper() + p[1:] if len(p) > 1 else p.upper() for p in a_parts)
+            if a_slug not in candidates:
+                candidates.append(a_slug)
+
+    return candidates[:4]
+
 
 def strip_accents(text: str) -> str:
     s = (text or "").replace("ё", "е").replace("Ё", "Е")
@@ -412,15 +505,24 @@ def score_perfume_card_match(
     from collections import Counter as _Counter
 
     cand_raw = unquote(candidate_title_or_url or "")
-    # Выделяем URL-слаг, если передана ссылка Aromo
+    # Выделяем URL-слаг, если передана ссылка Aromo.ru или Fragrantica.ru
     cand_url_slug = ""
-    m_slug = re.search(r"aromo\.ru/fragrance/([^/?#]+)", cand_raw, re.I)
-    if m_slug:
-        cand_url_slug = m_slug.group(1)
+    m_slug_aromo = re.search(r"aromo\.ru/fragrance/([^/?#]+)", cand_raw, re.I)
+    m_slug_frag = re.search(r"fragrantica\.(?:ru|com)/perfume/[^/?#]+/([^/?#]+?)(?:-\d+)?\.html", cand_raw, re.I)
+    if m_slug_aromo:
+        cand_url_slug = m_slug_aromo.group(1)
         cand_url_slug = re.sub(r"-\d+$", "", cand_url_slug)
         cand_url_slug = re.sub(
             r"-(?:perfume-water|eau-de-parfum|toilet-water|eau-de-toilette|eau-de-cologne|perfume-extract|extrait-de-parfum|cologne|perfume|mist|fragrant-haze|fragrance-mist|solid-perfume|oil|deodorant)+",
             "-",
+            cand_url_slug,
+            flags=re.I,
+        )
+    elif m_slug_frag:
+        cand_url_slug = m_slug_frag.group(1)
+        cand_url_slug = re.sub(
+            r"-(?:eau-de-parfum|eau-de-toilette|eau-de-cologne|extrait-de-parfum|parfum|cologne|hair-mist|body-mist)+$",
+            "",
             cand_url_slug,
             flags=re.I,
         )
@@ -470,10 +572,10 @@ def score_perfume_card_match(
         elif t.isdigit() and (str(int(t)) in cand_words or f"00{int(t)}" in cand_words):
             matched_title += 1
 
-    if len(title_tokens) <= 3:
+    if len(title_tokens) <= 5:
         required_matches = len(title_tokens)
     else:
-        required_matches = max(3, int(len(title_tokens) * 0.75))
+        required_matches = max(4, int(len(title_tokens) * 0.85))
 
     if matched_title < required_matches:
         return 0.0
@@ -495,6 +597,7 @@ def score_perfume_card_match(
         "intense", "elixir", "absolu", "absolute", "extreme", "sport", "cologne",
         "noir", "blanche", "rouge", "froide", "paille", "pour", "femme", "homme",
         "tendre", "fraiche", "vive", "anthracite", "velvet", "nectar", "privee",
+        "rocks", "paradis", "paradise", "refill", "anniversary", "collector",
     ]
     orig_words_set = set(re.sub(r"[^a-zа-я0-9]+", " ", orig_lower).split())
     cand_check_set = set(slug_tokens) if slug_tokens else cand_words
@@ -832,15 +935,271 @@ async def find_encyclopedia_perfume_url(page, brand: str, title: str) -> str | N
 # =====================================================================
 # 4. ПАРСИНГ 3-УРОВНЕВОЙ ПИРАМИДЫ НОТ (С ПРОЦЕНТАМИ ГОЛОСОВ) И ВСЕХ ОТЗЫВОВ
 # =====================================================================
+def parse_fragrantica_pyramid_from_html(html_content: str) -> dict | None:
+    """
+    Извлекает ТОЧНУЮ 1-в-1 3-уровневую пирамиду со страницы Fragrantica.ru:
+    1) Сначала из визуального блока #pyramid (Верхние ноты / Средние ноты / Базовые ноты) —
+       ровно те же ноты и в том же порядке, что отображаются на сайте Fragrantica.ru!
+    2) Если блок #pyramid отсутствует в DOM, извлекает из официального текстового описания
+       ("Верхние ноты: ...; средние ноты: ...; базовые ноты: ...").
+    """
+    if not html_content:
+        return None
+    soup = BeautifulSoup(html_content, "html.parser")
+
+    def _split_frag_notes(raw_chunk: str) -> list[str]:
+        cleaned = re.sub(r"\([^)]*\)", "", raw_chunk or "")
+        parts = re.split(r"\s*(?:,|;|\bи\b)\s*", cleaned)
+        out: list[str] = []
+        for p in parts:
+            cn = clean_note_name(p)
+            if cn and cn not in out:
+                out.append(cn)
+        return out
+
+    # Способ 1: прямой разбор блока #pyramid (1-в-1 с визуальной пирамидой Fragrantica.ru)
+    pyr_root = soup.find(id="pyramid")
+    if pyr_root:
+        top_notes: list[str] = []
+        heart_notes: list[str] = []
+        base_notes: list[str] = []
+
+        # На Fragrantica.ru внутри #pyramid идут заголовки h4 ("Верхние ноты", "Средние ноты", "Базовые ноты")
+        # и сразу за каждым заголовком — div со ссылками/карточками нот (<a href="/notes/..."> или <div><a .../>Название</div>).
+        tier_headers = pyr_root.find_all(["h4", "h3", "div"])
+        current_tier = None
+        found_tiered_dom = False
+
+        # Обходим элементы в порядке документа внутри #pyramid
+        for h in pyr_root.find_all(["h4", "h3"]):
+            h_txt = re.sub(r"\s+", " ", h.get_text(" ", strip=True)).lower()
+            target_list = None
+            if "верхн" in h_txt and "нот" in h_txt:
+                target_list = top_notes
+            elif ("средн" in h_txt or "сердц" in h_txt) and "нот" in h_txt:
+                target_list = heart_notes
+            elif "базов" in h_txt and "нот" in h_txt:
+                target_list = base_notes
+            if target_list is None:
+                continue
+
+            found_tiered_dom = True
+            # Собираем ноты из следующего соседнего контейнера после h4
+            sib = h.find_next_sibling()
+            if sib:
+                # Внутри контейнера каждая нота — отдельный блок со ссылкой на /notes/
+                note_links = sib.select('a[href*="/notes/"]')
+                if note_links:
+                    for a_el in note_links:
+                        # Текст может лежать внутри <a> или в соседнем текстовом узле родительского div
+                        cand_txt = a_el.get_text(" ", strip=True)
+                        if not cand_txt and a_el.parent:
+                            cand_txt = a_el.parent.get_text(" ", strip=True)
+                        cn = clean_note_name(cand_txt)
+                        if cn and cn not in target_list:
+                            target_list.append(cn)
+                else:
+                    # Фолбэк: текстовые строки внутри контейнера уровня
+                    for line in sib.get_text("\n", strip=True).split("\n"):
+                        cn = clean_note_name(line)
+                        if cn and cn not in target_list:
+                            target_list.append(cn)
+
+        if found_tiered_dom and (top_notes or heart_notes or base_notes):
+            return {
+                "top_notes": top_notes[:12],
+                "heart_notes": heart_notes[:12],
+                "base_notes": base_notes[:12],
+            }
+
+        # Фолбэк внутри #pyramid: если пирамида одноуровневая (без деления на Верх/Сердце/База)
+        flat_links = pyr_root.select('a[href*="/notes/"]')
+        if flat_links:
+            flat_notes: list[str] = []
+            for a_el in flat_links:
+                cand_txt = a_el.get_text(" ", strip=True)
+                if not cand_txt and a_el.parent:
+                    cand_txt = a_el.parent.get_text(" ", strip=True)
+                cn = clean_note_name(cand_txt)
+                if cn and cn not in flat_notes:
+                    flat_notes.append(cn)
+            if flat_notes:
+                return classify_flat_notes_into_three_tiers(flat_notes)
+
+    # Способ 2: официальное описание Fragrantica.ru на странице
+    # "Верхние ноты: X; средние ноты: Y; базовые ноты: Z."
+    full_txt = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
+    m_fr = re.search(
+        r"(?i)Верхн(?:яя\s+нота|ие\s+ноты)\s*[:\-—]\s*([^.;\n]{2,320}?)[;.]\s*"
+        r"(?:средн(?:ие\s+ноты|яя\s+нота)|ноты\s+сердца)\s*[:\-—]\s*([^.;\n]{2,320}?)[;.]\s*"
+        r"(?:базов(?:ые\s+ноты|ая\s+нота)|ноты\s+базы)\s*[:\-—]\s*([^.;\n]{2,320}?)(?:\.|;|$)",
+        full_txt,
+    )
+    if m_fr:
+        top_l = _split_frag_notes(m_fr.group(1))
+        heart_l = _split_frag_notes(m_fr.group(2))
+        base_l = _split_frag_notes(m_fr.group(3))
+        if top_l and (heart_l or base_l):
+            return {
+                "top_notes": top_l[:12],
+                "heart_notes": heart_l[:12],
+                "base_notes": base_l[:12],
+            }
+
+    return None
+
+
+async def get_or_load_fragrantica_brand_links(page, brand: str) -> list[dict]:
+    global FRAGRANTICA_RATE_LIMITED_UNTIL
+    import time
+
+    if time.monotonic() < FRAGRANTICA_RATE_LIMITED_UNTIL:
+        return []
+
+    b_key = strip_accents(brand).lower().strip()
+    if not b_key:
+        return []
+
+    if b_key not in FRAGRANTICA_BRAND_CATALOG_LOCKS:
+        FRAGRANTICA_BRAND_CATALOG_LOCKS[b_key] = asyncio.Lock()
+
+    async with FRAGRANTICA_BRAND_CATALOG_LOCKS[b_key]:
+        if b_key in FRAGRANTICA_BRAND_CATALOG_CACHE:
+            return FRAGRANTICA_BRAND_CATALOG_CACHE[b_key]
+
+        slugs = get_fragrantica_designer_slugs(brand)
+        collected: list[dict] = []
+
+        for slug in slugs:
+            if time.monotonic() < FRAGRANTICA_RATE_LIMITED_UNTIL:
+                break
+            brand_url = f"https://www.fragrantica.ru/designers/{slug}.html"
+            try:
+                resp = await page.goto(brand_url, timeout=20000, wait_until="domcontentloaded")
+                if not resp:
+                    continue
+                if resp.status == 429:
+                    FRAGRANTICA_RATE_LIMITED_UNTIL = time.monotonic() + 90.0
+                    break
+                if resp.status >= 400:
+                    continue
+                await page.wait_for_timeout(800)
+
+                links = await page.evaluate(
+                    r"""() => {
+                        const out = [];
+                        const seen = new Set();
+                        for (const a of document.querySelectorAll('a[href*="/perfume/"]')) {
+                            const h = (a.href || a.getAttribute('href') || '').split('?')[0].split('#')[0];
+                            if (!h || !h.endsWith('.html') || seen.has(h)) continue;
+                            seen.add(h);
+                            const txt = (a.innerText || a.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+                            out.push({ href: h, text: txt.slice(0, 200) });
+                        }
+                        return out;
+                    }"""
+                )
+                if links and len(links) >= 2:
+                    collected = links
+                    break
+            except Exception:
+                continue
+
+        FRAGRANTICA_BRAND_CATALOG_CACHE[b_key] = collected
+        return collected
+
+
+async def find_fragrantica_perfume_url(page, brand: str, title: str) -> str | None:
+    global FRAGRANTICA_RATE_LIMITED_UNTIL
+    import time
+
+    if not title or time.monotonic() < FRAGRANTICA_RATE_LIMITED_UNTIL:
+        return None
+
+    # 1. Кэшированный каталог бренда на Fragrantica.ru (1 запрос на весь бренд!)
+    brand_links = await get_or_load_fragrantica_brand_links(page, brand)
+    if brand_links:
+        best_url = None
+        best_score = 0.0
+        for item in brand_links:
+            href = item.get("href") or ""
+            txt = item.get("text") or ""
+            full_u = urljoin("https://www.fragrantica.ru", href)
+            sc = score_perfume_card_match(brand, title, f"{txt} {full_u}", ignore_brand_check=True)
+            if sc > best_score:
+                best_score = sc
+                best_url = full_u
+        if best_url and best_score > 0:
+            return best_url
+
+    # 2. Поиск ссылки fragrantica.ru/perfume/ через поисковики (без лишних хитов по Fragrantica)
+    queries = clean_fragrantica_search_queries(brand, title)
+    for q in queries[:1]:
+        for engine_url in (
+            f"https://www.google.com/search?q={quote_plus('site:fragrantica.ru/perfume ' + q)}&hl=ru",
+            f"https://html.duckduckgo.com/html/?q={quote_plus('site:fragrantica.ru/perfume ' + q)}",
+            f"https://search.yahoo.com/search?p={quote_plus('site:fragrantica.ru/perfume ' + q)}",
+        ):
+            try:
+                await page.goto(engine_url, timeout=14000, wait_until="domcontentloaded")
+                await page.wait_for_timeout(700)
+                html = await page.content()
+                soup = BeautifulSoup(html, "html.parser")
+                best_url = None
+                best_score = 0.0
+                for a in soup.select("a[href]"):
+                    raw_h = a.get("href") or ""
+                    if "uddg=" in raw_h:
+                        m_ddg = re.search(r"uddg=([^&]+)", raw_h)
+                        if m_ddg:
+                            raw_h = unquote(m_ddg.group(1))
+                    elif "RU=" in raw_h:
+                        m_ru = re.search(r"RU=([^/]+)", raw_h)
+                        if m_ru:
+                            raw_h = unquote(m_ru.group(1))
+                    else:
+                        raw_h = unquote(raw_h)
+                    if "fragrantica.ru/perfume/" in raw_h and ".html" in raw_h:
+                        clean_u = raw_h.split("?")[0].split("#")[0]
+                        sc = score_perfume_card_match(brand, title, f"{a.get_text(' ', strip=True)} {clean_u}")
+                        if sc > best_score:
+                            best_score = sc
+                            best_url = clean_u
+                if best_url:
+                    return best_url
+            except Exception:
+                continue
+
+    return None
+
+
 async def fetch_exact_fragrantica_three_tier_pyramid(page, brand: str, title: str) -> dict | None:
     """
-    Ищет точную 3-уровневую пирамиду 1-в-1 со страницы Fragrantica.ru
-    ("Верхние ноты / Верхняя нота: ...; средние ноты / ноты сердца: ...; базовые ноты / базовая нота: ...").
-    Например, для Tom Ford Noir de Noir возвращает ровно:
-    - Верхние ноты: ['Шафран']
-    - Ноты сердца: ['Черная роза', 'Трюфель', 'Цветочные ноты']
-    - Базовые ноты: ['Пачули', 'Ваниль', 'Уд', 'Дубовый мох']
+    Гарантированно извлекает ТОЧНУЮ 3-уровневую пирамиду 1-в-1 с Fragrantica.ru:
+    1) Напрямую со страницы карточки https://www.fragrantica.ru/perfume/... (#pyramid + официальное описание);
+    2) Если Fragrantica временно отдала 429/Cloudflare — фолбэк по точным сниппетам с жёсткой проверкой фланкеров.
     """
+    global FRAGRANTICA_RATE_LIMITED_UNTIL
+    import time
+
+    # Этап 1: прямое открытие страницы Fragrantica.ru
+    if time.monotonic() >= FRAGRANTICA_RATE_LIMITED_UNTIL:
+        try:
+            frag_url = await find_fragrantica_perfume_url(page, brand, title)
+            if frag_url:
+                resp = await page.goto(frag_url, timeout=22000, wait_until="domcontentloaded")
+                if resp and resp.status == 429:
+                    FRAGRANTICA_RATE_LIMITED_UNTIL = time.monotonic() + 90.0
+                elif resp and resp.status < 400:
+                    await page.wait_for_timeout(1100)
+                    frag_html = await page.content()
+                    direct_pyr = parse_fragrantica_pyramid_from_html(frag_html)
+                    if direct_pyr:
+                        return direct_pyr
+        except Exception:
+            pass
+
+    # Этап 2: фолбэк по сниппетам (если прямой доступ к Fragrantica временно ограничен)
     clean_b = (brand or "").strip()
     clean_t = re.sub(
         r"(?i)\b(eau\s+de\s+parfum|eau\s+de\s+toilette|extrait\s+de\s+parfum|parfum|edp|edt|парфюмерная\s+вода|туалетная\s+вода|духи)\b",
@@ -866,6 +1225,10 @@ async def fetch_exact_fragrantica_three_tier_pyramid(page, brand: str, title: st
         quote_plus(f'site:fragrantica.ru/perfume "{clean_b}" "{clean_t}"'),
     ]
 
+    pure_t_toks = _extract_pure_title_tokens(brand, title)
+    orig_low = _merge_french_contractions(f"{brand} {title}")
+    snippet_flanker_guards = ("rocks", "paradis", "intense", "elixir", "absolu", "extreme", "cologne", "fraiche")
+
     for q in queries:
         for eng_url in (
             f"https://www.google.com/search?q={q}&hl=ru",
@@ -878,30 +1241,29 @@ async def fetch_exact_fragrantica_three_tier_pyramid(page, brand: str, title: st
                 s_html = await page.content()
                 s_txt = BeautifulSoup(s_html, "html.parser").get_text(" ", strip=True)
 
-                # Ищем классическую формулу Fragrantica.ru:
-                # "Верхняя нота / Верхние ноты: X; средние ноты / ноты сердца: Y; базовые ноты / базовая нота: Z."
-                pure_t_toks = _extract_pure_title_tokens(brand, title)
                 for m_fr in re.finditer(
-                    r"(?i)Верхн(?:яя\s+нота|ие\s+ноты)\s*[:\-—]\s*([^.;\n]{2,140}?)[;.]\s*(?:средн(?:ие\s+ноты|яя\s+нота)|ноты\s+сердца)\s*[:\-—]\s*([^.;\n]{2,180}?)[;.]\s*(?:базов(?:ые\s+ноты|ая\s+нота)|ноты\s+базы)\s*[:\-—]\s*([^.;\n]{2,180}?)(?:\.|;|$)",
+                    r"(?i)Верхн(?:яя\s+нота|ие\s+ноты)\s*[:\-—]\s*([^.;\n]{2,260}?)[;.]\s*(?:средн(?:ие\s+ноты|яя\s+нота)|ноты\s+сердца)\s*[:\-—]\s*([^.;\n]{2,260}?)[;.]\s*(?:базов(?:ые\s+ноты|ая\s+нота)|ноты\s+базы)\s*[:\-—]\s*([^.;\n]{2,260}?)(?:\.|;|$)",
                     s_txt,
                 ):
-                    ctx_before = _merge_french_contractions(s_txt[max(0, m_fr.start() - 220) : m_fr.start()])
+                    ctx_before = _merge_french_contractions(s_txt[max(0, m_fr.start() - 240) : m_fr.start()])
                     ctx_before_words = set(re.sub(r"[^a-zа-я0-9]+", " ", ctx_before).split())
                     if pure_t_toks and not all(t in ctx_before_words or (len(t) >= 4 and t in ctx_before) for t in pure_t_toks):
+                        continue
+                    # Защита от подмены фланкеров в сниппете (например, Angels' Share vs Angels' Share On The Rocks)
+                    if any((fg in orig_low) != (fg in ctx_before_words) for fg in snippet_flanker_guards):
                         continue
                     top_l = _split_frag_notes(m_fr.group(1))
                     heart_l = _split_frag_notes(m_fr.group(2))
                     base_l = _split_frag_notes(m_fr.group(3))
                     if top_l and (heart_l or base_l):
                         return {
-                            "top_notes": top_l[:10],
-                            "heart_notes": heart_l[:10],
-                            "base_notes": base_l[:10],
+                            "top_notes": top_l[:12],
+                            "heart_notes": heart_l[:12],
+                            "base_notes": base_l[:12],
                         }
             except Exception:
                 continue
     return None
-
 
 def parse_aromo_pyramid_and_reviews(html_content: str) -> tuple[dict | None, list[dict]]:
     """
@@ -1392,47 +1754,57 @@ async def sync_worker(worker_id: int, queue: asyncio.Queue, context, total_count
         title = (perf.get("title") or "").strip()
 
         try:
+            pyramid = None
+            reviews: list[dict] = []
+            pyr_source = "нет"
+
+            # 1. ПРИОРИТЕТ #1: точная 3-уровневая пирамида 1-в-1 с Fragrantica.ru
+            exact_frag_pyr = await fetch_exact_fragrantica_three_tier_pyramid(page, brand, title)
+            if exact_frag_pyr:
+                pyramid = exact_frag_pyr
+                pyr_source = "Fragrantica"
+
+            # 2. Aromo.ru: забираем все отзывы + фолбэк пирамиды, если Fragrantica недоступна
             enc_url = await find_encyclopedia_perfume_url(page, brand, title)
-            if not enc_url:
+            if enc_url:
+                if page.url.split("?")[0] != enc_url.split("?")[0]:
+                    await page.goto(enc_url, timeout=25000, wait_until="domcontentloaded")
+                    await page.wait_for_timeout(900)
+
+                # Раскрываем ВСЕ страницы отзывов кнопкой «Показать ещё ... отзывов» (до 15 кликов = все 45–150+ отзывов!)
+                for _ in range(15):
+                    try:
+                        clicked_more = await page.evaluate(
+                            r"""() => {
+                                const els = Array.from(document.querySelectorAll('a, button, span, div'));
+                                for (const el of els) {
+                                    const t = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                                    if ((t.startsWith('показать ещ') || t.startsWith('загрузить ещ')) && t.includes('отзыв') && t.length < 45) {
+                                        if (el.scrollIntoView) el.scrollIntoView({ block: 'center' });
+                                        el.click();
+                                        return true;
+                                    }
+                                }
+                                return false;
+                            }"""
+                        )
+                        if not clicked_more:
+                            break
+                        await page.wait_for_timeout(850)
+                    except Exception:
+                        break
+
+                html = await page.content()
+                aromo_pyr, reviews = parse_aromo_pyramid_and_reviews(html)
+                if not pyramid and aromo_pyr:
+                    pyramid = aromo_pyr
+                    pyr_source = "Aromo"
+
+            if not pyramid and not reviews:
                 print(f"⚪ [{idx}/{total_count}] {brand} — {title}: карточка не найдена")
                 queue.task_done()
                 await asyncio.sleep(random.uniform(0.3, 0.7))
                 continue
-
-            if page.url.split("?")[0] != enc_url.split("?")[0]:
-                await page.goto(enc_url, timeout=25000, wait_until="domcontentloaded")
-                await page.wait_for_timeout(900)
-
-            # Раскрываем ВСЕ страницы отзывов кнопкой «Показать ещё ... отзывов» (до 15 кликов = все 45–150+ отзывов!)
-            for _ in range(15):
-                try:
-                    clicked_more = await page.evaluate(
-                        r"""() => {
-                            const els = Array.from(document.querySelectorAll('a, button, span, div'));
-                            for (const el of els) {
-                                const t = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                                if ((t.startsWith('показать ещ') || t.startsWith('загрузить ещ')) && t.includes('отзыв') && t.length < 45) {
-                                    if (el.scrollIntoView) el.scrollIntoView({ block: 'center' });
-                                    el.click();
-                                    return true;
-                                }
-                            }
-                            return false;
-                        }"""
-                    )
-                    if not clicked_more:
-                        break
-                    await page.wait_for_timeout(850)
-                except Exception:
-                    break
-
-            html = await page.content()
-            pyramid, reviews = parse_aromo_pyramid_and_reviews(html)
-
-            # Проверяем точную 3-уровневую пирамиду 1-в-1 с Fragrantica.ru ("Верхняя нота: Шафран; Средние ноты: Черная роза, Трюфель и Цветочные ноты; Базовые ноты: Пачули, Ваниль, Уд и Дубовый мох")
-            exact_frag_pyr = await fetch_exact_fragrantica_three_tier_pyramid(page, brand, title)
-            if exact_frag_pyr:
-                pyramid = exact_frag_pyr
 
             up_pyr, added_revs = save_fragrantica_data_safely(pid, pyramid, reviews)
 
@@ -1441,12 +1813,16 @@ async def sync_worker(worker_id: int, queue: asyncio.Queue, context, total_count
                 t_cnt = len(pyramid.get("top_notes") or [])
                 h_cnt = len(pyramid.get("heart_notes") or [])
                 b_cnt = len(pyramid.get("base_notes") or [])
-                notes_summary = f"Верх: {t_cnt}, Сердце: {h_cnt}, База: {b_cnt}"
+                notes_summary = f"{pyr_source} | Верх: {t_cnt}, Сердце: {h_cnt}, База: {b_cnt}"
 
             print(
                 f"✅ [{idx}/{total_count}] {brand} — {title} -> "
-                f"Пирамида ({notes_summary}) | Отзывов: {len(reviews)} (+{added_revs}) | URL: {enc_url}"
+                f"Пирамида ({notes_summary}) | Отзывов: {len(reviews)} (+{added_revs}) | URL: {enc_url or 'Fragrantica'}"
             )
+            if total_count <= 5 and pyramid:
+                print(f"   🔺 Верх: {', '.join(pyramid.get('top_notes') or [])}")
+                print(f"   ❤️ Сердце: {', '.join(pyramid.get('heart_notes') or [])}")
+                print(f"   🪵 База: {', '.join(pyramid.get('base_notes') or [])}")
         except Exception as e:
             print(f"⚠️ [{idx}/{total_count}] Пропуск {brand} — {title}: {e}")
 
