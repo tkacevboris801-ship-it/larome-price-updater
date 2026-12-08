@@ -382,7 +382,10 @@ def _extract_pure_title_tokens(brand: str, title: str) -> list[str]:
         " ",
         title_clean,
     )
-    raw_tokens = normalize_tokens(title_no_conc, keep_eau_if_short=True)
+    # Убираем год переиздания (например, "2022" в "L'Eau Serge Lutens 2022"), чтобы при отсутствии отдельной
+    # карточки 2022 года на Aromo аромат точно находил основную карточку "L'Eau Serge Lutens"!
+    title_no_year = re.sub(r"\b(19[89]\d|20[0-2]\d)\b", " ", title_no_conc)
+    raw_tokens = normalize_tokens(title_no_year, keep_eau_if_short=True)
     pure = [t for t in raw_tokens if t not in brand_set]
     # Если после удаления бренда и стоп-слов ничего не осталось (например, аромат называется так же, как бренд, "Chanel №5" или "Serge Lutens"),
     # берём исходные токены названия
@@ -506,9 +509,23 @@ def score_perfume_card_match(
     extra_slug_words = []
     if slug_tokens:
         allowed_slug = set(title_tokens) | brand_set | {"eau", "de", "la", "le", "les", "du", "des", "par", "et"}
+        def _is_close_typo(w: str, targets: set[str]) -> bool:
+            for t in targets:
+                if abs(len(w) - len(t)) <= 1 and len(w) >= 4 and len(t) >= 4 and w[0] == t[0] and w[-2:] == t[-2:]:
+                    # Проверяем, что разница ровно в 1 букву (например, опечатка в URL Aromo "dreau" vs "deau")
+                    a, b = (w, t) if len(w) >= len(t) else (t, w)
+                    if len(a) == len(b):
+                        if sum(1 for x, y in zip(a, b) if x != y) <= 1:
+                            return True
+                    else:
+                        for idx_c in range(len(a)):
+                            if a[:idx_c] + a[idx_c + 1:] == b:
+                                return True
+            return False
+
         extra_slug_words = [
             w for w in slug_tokens
-            if w not in allowed_slug and not w.isdigit() and len(w) >= 2
+            if w not in allowed_slug and not w.isdigit() and len(w) >= 2 and not _is_close_typo(w, allowed_slug)
         ]
         # Не допускаем лишних смысловых слов в названии карточки на Aromo.ru!
         if len(extra_slug_words) >= 1 and len(title_tokens) <= 3:
@@ -516,9 +533,15 @@ def score_perfume_card_match(
         if len(extra_slug_words) >= 2:
             return 0.0
 
+    # Бонус за точное совпадение года переиздания (если в названии есть год, например 2022, и на Aromo есть именно версия 2022)
+    year_bonus = 0.0
+    m_yr = re.search(r"\b(19[89]\d|20[0-2]\d)\b", title or "")
+    if m_yr and m_yr.group(1) in cand_words:
+        year_bonus = 1.5
+
     ratio = matched_title / max(1, len(title_tokens))
     penalty = len(extra_slug_words) * 0.5
-    return round(matched_title * 2.0 + ratio - penalty, 3)
+    return round(matched_title * 2.0 + ratio + year_bonus - penalty, 3)
 
 
 def is_matching_perfume_card(
