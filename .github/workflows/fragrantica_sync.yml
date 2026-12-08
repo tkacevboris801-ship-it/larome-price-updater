@@ -1,29 +1,25 @@
-name: Sillage Fragrantica Notes & Reviews Sync
+name: Sillage Official XML Feeds Sync (GoldApple, RiveGauche, Letual)
 
 on:
   schedule:
-    # Запускается автоматически каждый день в 03:30 UTC (06:30 утра по Москве, чтобы не делить очередь с update_prices) на 25 шардах
-    - cron: '30 3 * * *'
+    # Автоматический ежедневный запуск в 05:00 UTC (08:00 по Москве — перед основным update_prices в 09:00)
+    # Проходит все 12 641 духов за 1–2 минуты на 1 сервере без прокси и без антибота!
+    - cron: '0 5 * * *'
   workflow_dispatch:
     inputs:
       search_query:
-        description: 'Быстрый тест 1 аромата за 30 сек (например: Tom Ford Noir de Noir). Оставь пустым для обновления всей базы!'
+        description: 'Быстрый тест 1 аромата (например: Kilian Angels Share On The Rocks). Оставь пустым для обновления всей базы!'
         required: false
         default: ''
-      batch_size:
-        description: 'Ароматов на 1 шард (25 x 550 = 13750 духов за один запуск)'
-        required: false
-        default: '550'
 
 concurrency:
-  group: sillage-fragrantica-sync
+  group: sillage-official-feeds-sync
   cancel-in-progress: false
 
 jobs:
-  sync-single-perfume:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.search_query != '' }}
+  sync-official-feeds:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -33,52 +29,20 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install dependencies and Chromium
+      - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install playwright beautifulsoup4 supabase
-          playwright install --with-deps chromium
+          pip install supabase
 
-      - name: Run quick single perfume Fragrantica sync
+      - name: Run official XML/YML feeds sync
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          RU_PROXY: ${{ secrets.RU_PROXY }}
         run: |
-          echo "🎯 Быстрое обновление пирамиды и ВСЕХ отзывов с Fragrantica по запросу: ${{ github.event.inputs.search_query }}"
-          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python sync_fragrantica.py "${{ github.event.inputs.search_query }}" --workers 1
-
-  sync-fragrantica-shard:
-    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.search_query == '' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install dependencies and Chromium
-        run: |
-          pip install --upgrade pip
-          pip install playwright beautifulsoup4 supabase
-          playwright install --with-deps chromium
-
-      - name: Run Fragrantica sync shard ${{ matrix.shard }}
-        env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          RU_PROXY: ${{ secrets.RU_PROXY }}
-        run: |
-          BATCH="${{ github.event.inputs.batch_size || '550' }}"
-          OFFSET=$(( ${{ matrix.shard }} * BATCH ))
-          echo "🌿 Запуск шарда #${{ matrix.shard }}: offset=$OFFSET, limit=$BATCH"
-          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python sync_fragrantica.py --offset "$OFFSET" --limit "$BATCH" --workers 4
+          if [ -n "${{ github.event.inputs.search_query }}" ]; then
+            echo "🎯 Быстрый тест фидов по запросу: ${{ github.event.inputs.search_query }}"
+            python sync_feeds.py "${{ github.event.inputs.search_query }}"
+          else
+            echo "🚀 Полная синхронизация Золотого Яблока, Рив Гош и ЛЭТУАЛЬ из официальных фидов..."
+            python sync_feeds.py
+          fi
