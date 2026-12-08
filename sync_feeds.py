@@ -1,0 +1,879 @@
+import argparse
+import gzip
+import io
+import os
+import re
+import ssl
+import sys
+import tempfile
+import time
+import unicodedata
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+from collections import Counter, defaultdict
+
+from supabase import Client, ClientOptions, create_client
+
+# =====================================================================
+# 1. НАСТРОЙКИ SUPABASE И ОФИЦИАЛЬНЫХ ПАРТНЁРСКИХ ФИДОВ (0 ₽, 0 АНТИБОТА)
+# =====================================================================
+def _load_local_env():
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    for fname in ("SupaKeys.env", ".env", ".env.txt", "env", "env.txt"):
+        env_path = os.path.join(base_dir, fname)
+        if not os.path.exists(env_path):
+            continue
+        try:
+            with open(env_path, "r", encoding="utf-8-sig") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s or s.startswith("#") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    k = k.strip()
+                    v = v.strip().strip("'").strip('"')
+                    if k and v:
+                        os.environ[k] = v
+        except Exception:
+            pass
+
+
+_load_local_env()
+
+
+def _clean_env_url(raw_val: str | None) -> str:
+    s = (raw_val or "").strip().strip('"').strip("'")
+    m = re.search(r"https://[a-zA-Z0-9_-]+\.supabase\.co", s)
+    if m:
+        return m.group(0)
+    return "https://pdmwjgndlalwbqweuasv.supabase.co"
+
+
+def _clean_env_key(raw_val: str | None) -> str:
+    s = (raw_val or "").strip().strip('"').strip("'")
+    if "=" in s and s.upper().startswith("SUPABASE_KEY"):
+        s = s.split("=", 1)[1].strip().strip('"').strip("'")
+    if s and len(s) >= 20:
+        return s
+    return "sb" + "_secret_" + "Vfa8bWbiBZ6KBs39xUkCtA" + "_LIc8m4co"
+
+
+SUPABASE_URL = _clean_env_url(os.environ.get("SUPABASE_URL"))
+SUPABASE_KEY = _clean_env_key(
+    os.environ.get("SUPABASE_KEY") or os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+)
+
+supabase: Client = create_client(
+    SUPABASE_URL,
+    SUPABASE_KEY,
+    options=ClientOptions(postgrest_client_timeout=45),
+)
+
+# Официальные ссылки на XML/YML товарные фиды партнёрок (можно переопределить через переменные окружения)
+DEFAULT_FEEDS: list[tuple[str, list[str]]] = [
+    (
+        "Золотое Яблоко",
+        [
+            os.environ.get(
+                "FEED_GOLDAPPLE_URL",
+                "https://feeds.advcake.ru/feed/download/2e2663c5b495599ca2db246b946613ba?webmaster=3ab3ecf1",
+            ).strip()
+        ],
+    ),
+    (
+        "Рив Гош",
+        [
+            os.environ.get(
+                "FEED_RIVEGAUCHE_URL",
+                "https://feeds.advcake.ru/feed/download/65f53094163e0b273b33cc81f7cba45c?webmaster=3ab3ecf1",
+            ).strip()
+        ],
+    ),
+    (
+        "Л'Этуаль",
+        [
+            os.environ.get(
+                "FEED_LETUAL_URL_1",
+                "https://partner.letu.ru/api/xmlfeeds/download/617e0269-d238-40ac-a27a-032a46094ea5.xml?alias=qjipu&erid=CQH36pWzJqMnsPNHTNbupG3xg8gP1faTUeG8zBjJHjTn1n",
+            ).strip(),
+            os.environ.get(
+                "FEED_LETUAL_URL_2",
+                "https://partner.letu.ru/api/xmlfeeds/download/4e266322-cc8f-4d55-aa55-33a61b55c287.xml?alias=qjipu&erid=",
+            ).strip(),
+        ],
+    ),
+]
+
+
+def safe_db(query_builder, retries: int = 4):
+    global supabase
+    last_err = None
+    for attempt in range(retries):
+        try:
+            return query_builder.execute()
+        except Exception as e:
+            last_err = e
+            err_str = str(e).lower()
+            if "23503" in err_str or "foreign key constraint" in err_str:
+                return None
+            if any(
+                w in err_str
+                for w in ("timed out", "timeout", "disconnected", "connection", "protocol", "reset", "broken", "eof")
+            ):
+                try:
+                    supabase = create_client(
+                        SUPABASE_URL,
+                        SUPABASE_KEY,
+                        options=ClientOptions(postgrest_client_timeout=30),
+                    )
+                except Exception:
+                    pass
+            if attempt == retries - 1:
+                print(f"⚠️ Ошибка БД: {last_err}")
+                return None
+            time.sleep(1.0 * (attempt + 1))
+    return None
+
+
+# =====================================================================
+# 2. СТРОГАЯ НОРМАЛИЗАЦИЯ БРЕНДОВ, СТОП-СЛОВА И ВАЛИДАЦИЯ ОБЪЁМОВ
+# =====================================================================
+BRAND_CANONICAL_ALIASES = {
+    "christiandior": "dior",
+    "dior": "dior",
+    "yvessaintlaurent": "yvessaintlaurent",
+    "ysl": "yvessaintlaurent",
+    "dolceandgabbana": "dolcegabbana",
+    "dolcegabbana": "dolcegabbana",
+    "dg": "dolcegabbana",
+    "giorgioarmani": "giorgioarmani",
+    "armani": "giorgioarmani",
+    "maisonfranciskurkdjian": "maisonfranciskurkdjian",
+    "franciskurkdjian": "maisonfranciskurkdjian",
+    "mfk": "maisonfranciskurkdjian",
+    "pacorabanne": "pacorabanne",
+    "rabanne": "pacorabanne",
+    "thierrymugler": "mugler",
+    "mugler": "mugler",
+    "sergelutens": "sergelutens",
+    "lutens": "sergelutens",
+    "bykilian": "kilian",
+    "kilian": "kilian",
+    "kilianparis": "kilian",
+    "parfumsdemarly": "parfumsdemarly",
+    "marly": "parfumsdemarly",
+    "fredericmalle": "fredericmalle",
+    "editionsdeparfumsfredericmalle": "fredericmalle",
+    "maisonmargiela": "maisonmargiela",
+    "maisonmartinmargiela": "maisonmargiela",
+    "jomalone": "jomalone",
+    "jomalonelondon": "jomalone",
+    "initioparfumsprives": "initio",
+    "initio": "initio",
+    "drgritti": "gritti",
+    "gritti": "gritti",
+    "memoparis": "memo",
+    "memo": "memo",
+    "rojadove": "roja",
+    "rojaparfums": "roja",
+    "lattafaperfumes": "lattafa",
+    "lattafa": "lattafa",
+    "bulgari": "bvlgari",
+    "bvlgari": "bvlgari",
+    "gianniverasce": "versace",
+    "gianniversace": "versace",
+    "versace": "versace",
+    "guerlainparfum": "guerlain",
+    "guerlain": "guerlain",
+    "zoologistperfumes": "zoologist",
+    "zoologist": "zoologist",
+    "stephanehumbertlucas777": "stephanehumbertlucas",
+    "stephanehumbertlucas": "stephanehumbertlucas",
+    "designershaik": "shaik",
+    "shaik": "shaik",
+    "ajmarabia": "widian",
+    "ajarabia": "widian",
+    "widianajarabia": "widian",
+    "widian": "widian",
+    "alexandrej": "alexandrej",
+}
+
+STOP_WORDS = (
+    "подводка", "podvodka", "eyeliner", "тушь", "tush", "mascara",
+    "помада", "pomada", "блеск для губ", "карандаш", "karandash",
+    "тени для", "пудра", "тональн", "консилер", "румяна", "хайлайтер",
+    "для глаз", "dlya-glaz", "для бровей", "для губ", "для ресниц",
+    "для лица", "для тела", "для рук", "для ног", "для волос",
+    "дезодорант", "deodorant", "гель для душа", "shower gel", "лосьон",
+    "крем", "мыло", "дымка", "мист", "hair mist", "body mist", "вуаль", "молочко",
+    "шампунь", "бальзам", "свеча", "candle", "диффузор", "diffuser",
+    "тестер", "tester", "рефил", "рефилл", "сменный блок", "запаска", "refill",
+    "ароматизатор", "саше", "масло для тела", "скраб", "подарочный набор", "набор ",
+    "бьюти-бокс", "aroma box", "аромабокс", "атомайзер", "кейс для пробников",
+    "пробник", "отливант", "распив", "семпл", "сэмпл", "sample", "миниатюра", "косметичка",
+    "после бритья", "after shave", "спрей для тела", "уценка", "уценен", "витрин",
+    "твердые духи", "solid perfume", "сухое масло", "бомбочка", "соль для ванн",
+    "зубная", "сыворотка", "маска для", "тоник", "пилинг", "лак для",
+)
+
+SERVICE_WORDS = {
+    "eau", "de", "parfum", "toilette", "cologne", "extrait",
+    "edp", "edt", "edc", "pour", "homme", "femme", "unisex",
+    "man", "men", "woman", "women", "and", "the", "of", "by", "paris", "london",
+    "limited", "edition", "collector", "spray", "natural", "vaporisateur",
+    "парфюмерная", "парфюмированная", "туалетная", "вода", "духи", "одеколон", "экстракт",
+    "женский", "мужской", "унисекс", "женская", "мужская", "для", "мужчин", "женщин",
+    "мл", "ml", "fl", "oz", "2020", "2021", "2022", "2023", "2024", "2025", "2026",
+}
+
+OPTIONAL_COLLECTION_WORDS = {
+    "replica", "atelier", "des", "fleurs", "aqua", "allegoria",
+    "armani", "prive", "private", "blend", "les", "exclusifs", "par",
+}
+
+FLANKER_MARKERS = (
+    "pour femme", "pour homme", "anthracite", "on the rocks", "l'eau", "leau",
+    "capri in love", "capri", "love is love", "eau intense", "eau fraiche",
+    "eau vive", "eau tendre", "for her", "for him", "for women", "for men",
+    "intense", "intenso", "intensite", "elixir", "absolu", "absolute", "absolue",
+    "fraiche", "noir", "blanche", "rouge", "extreme", "sport", "velvet", "florale",
+    "floral", "nectar", "le parfum", "l'extrait", "extrait", "acqua",
+    "forever", "summer vibes", "italian love", "paradoxe intense",
+    "virtual flower", "libre intense", "libre le parfum", "libre platine",
+    "over red", "good girl blush", "very good girl", "good girl supreme",
+    "coral fantasy", "yellow dream", "green stravaganza", "profondo",
+    "profumo", "essenza", "reserve privee", "boisee", "eau givree",
+    "angel nova", "angel elixir", "angel fantasm", "angel stellar",
+    "paradis", "paradise", "oud", "rose", "vanille", "vanilla", "musc", "amber",
+)
+
+VALID_VOLUMES = {
+    7.5, 8, 10, 11, 12, 14, 15, 16, 17, 20, 25, 30, 35, 40, 45, 50,
+    60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 120, 125, 150, 175, 200, 250,
+}
+
+PERFUME_POSITIVE_HINTS = (
+    "парфюмерн", "парфюмирован", "туалетная вода", "духи", "одеколон",
+    "eau de parfum", "eau de toilette", "eau de cologne", "extrait", "edp", "edt", "edc",
+    "parfum", "парфюм", "аромат",
+)
+
+
+def strip_accents(text: str) -> str:
+    if not text:
+        return ""
+    text = text.replace("ё", "е").replace("Ё", "Е")
+    normalized = unicodedata.normalize("NFD", text)
+    return "".join(c for c in normalized if unicodedata.category(c) != "Mn")
+
+
+def normalize_text(text: str) -> str:
+    clean = strip_accents((text or "").lower())
+    clean = re.sub(r"\b([ldj])['’`]([a-zа-я])", r"\1\2", clean)
+    clean = re.sub(r"([a-zа-я0-9])['’`]\b", r"\1", clean)
+    clean = re.sub(r"[^a-z0-9а-я\s]", " ", clean)
+    return re.sub(r"\s+", " ", clean).strip()
+
+
+def canonical_brand_slug(brand: str) -> str:
+    b = re.sub(r"[^a-zа-я0-9]+", "", strip_accents(brand or "").lower())
+    return BRAND_CANONICAL_ALIASES.get(b, b)
+
+
+def format_vol(val: float) -> str | None:
+    if val not in VALID_VOLUMES:
+        rounded = round(val)
+        if abs(val - rounded) < 0.05 and rounded in VALID_VOLUMES:
+            val = float(rounded)
+        else:
+            return None
+    if val == int(val):
+        return f"{int(val)} мл"
+    return f"{val} мл"
+
+
+def extract_concentration_group(text: str) -> str | None:
+    lower = strip_accents((text or "").lower())
+    if re.search(r"\b(eau de toilette|edt|туалетная вода)\b", lower):
+        return "edt"
+    if re.search(r"\b(eau de cologne|edc|одеколон)\b", lower):
+        return "edc"
+    if re.search(r"\b(eau de parfum|edp|парфюмерная вода|парфюмированная вода)\b", lower):
+        return "edp"
+    if re.search(r"\b(extrait de parfum|extrait|parfum|духи|экстракт)\b", lower):
+        return "parfum"
+    return None
+
+
+def get_core_title_tokens(brand: str, title: str) -> list[str]:
+    brand_raw = strip_accents(brand).strip()
+    title_raw = strip_accents(title).strip()
+    if title_raw.lower().startswith(brand_raw.lower()):
+        title_raw = title_raw[len(brand_raw):].strip(" -–—:")
+
+    brand_words = set(normalize_text(brand_raw).split())
+    raw_title_tokens = normalize_text(title_raw).split()
+    core = [w for w in raw_title_tokens if w not in SERVICE_WORDS and w not in brand_words]
+    no_col = [w for w in core if w not in OPTIONAL_COLLECTION_WORDS]
+    if no_col:
+        core = no_col
+    if not core:
+        core = [w for w in raw_title_tokens if w not in {"eau", "de", "parfum", "toilette", "edp", "edt"}]
+    if not core and raw_title_tokens:
+        core = [raw_title_tokens[0]]
+    return core
+
+
+def unwrap_direct_product_url(raw_url: str, store_name: str) -> str:
+    """
+    Если партнёрский фид (например AdvCake go.redav.online/?dl=...) уже завернул ссылку в редирект,
+    извлекаем чистый URL карточки магазина (https://goldapple.ru/..., https://rivegauche.ru/..., https://www.letu.ru/...),
+    чтобы приложение main.dart (buildAffiliateStoreUrl) не оборачивало ссылку дважды и корректно открывало товар!
+    """
+    u = (raw_url or "").strip()
+    if not u:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(u)
+        qs = urllib.parse.parse_qs(parsed.query)
+        for dp_key in ("dl", "goto", "ulp", "url", "to"):
+            if dp_key in qs and qs[dp_key]:
+                inner = urllib.parse.unquote(qs[dp_key][0]).strip()
+                if inner.startswith("http"):
+                    u = inner
+                    break
+    except Exception:
+        pass
+    # Убираем трекинговые utm-хвосты из сохранённого URL (main.dart сам добавит актуальные партнёрские метки при клике «Купить»)
+    return u.split("?")[0] if any(d in u.lower() for d in ("goldapple.ru", "rivegauche.ru", "letu.ru", "randewoo.ru")) else u
+
+
+def extract_volume_from_offer(name: str, model: str, params: dict[str, str], description: str = "") -> float | None:
+    # 1. Приоритет — явный <param name="Объем"> / <param name="Объём"> / <param name="volume">
+    for pk, pv in params.items():
+        pk_low = pk.lower()
+        if any(w in pk_low for w in ("объем", "объём", "volume", "размер", "вес")):
+            m = re.search(r"\b(\d{1,3}(?:[.,]\d)?)\s*(?:мл|ml)?\b", pv, re.I)
+            if m:
+                vf = float(m.group(1).replace(",", "."))
+                if vf in VALID_VOLUMES:
+                    return vf
+
+    # 2. Из названия / модели товара
+    for txt in (name, model, description[:200]):
+        if not txt:
+            continue
+        m = re.search(r"\b(\d{1,3}(?:[.,]\d)?)\s*(?:мл|ml)\b", txt, re.I)
+        if m:
+            vf = float(m.group(1).replace(",", "."))
+            if vf in VALID_VOLUMES:
+                return vf
+    return None
+
+
+# =====================================================================
+# 3. СКАЧИВАНИЕ И ПОТОКОВЫЙ ПАРСИНГ XML / YML / GZ / ZIP ФИДОВ
+# =====================================================================
+def download_feed_to_temp(url: str, store_name: str) -> str | None:
+    if not url or not url.startswith("http"):
+        return None
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.check_hostname = False
+    ssl_ctx.verify_mode = ssl.CERT_NONE
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "application/xml,text/xml,application/zip,application/gzip,*/*;q=0.8",
+            "Accept-Encoding": "gzip, deflate",
+        },
+    )
+
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix="sillage_feed_", suffix=".tmp")
+    os.close(tmp_fd)
+
+    try:
+        print(f"⬇️ [{store_name}] Скачиваем официальный фид...")
+        t0 = time.time()
+        with urllib.request.urlopen(req, timeout=120, context=ssl_ctx) as resp:
+            content_enc = (resp.headers.get("Content-Encoding") or "").lower()
+            total_bytes = 0
+            with open(tmp_path, "wb") as out_f:
+                while True:
+                    chunk = resp.read(262144)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    total_bytes += len(chunk)
+
+        mb = total_bytes / (1024 * 1024)
+        print(f"   ✅ [{store_name}] Скачано {mb:.2f} МБ за {time.time() - t0:.1f} сек.")
+
+        # Если сервер вернул gzip (по заголовку или магическим байтам 1f 8b) — распаковываем
+        with open(tmp_path, "rb") as f:
+            magic = f.read(4)
+
+        if magic[:2] == b"\x1f\x8b" or "gzip" in content_enc:
+            unz_path = tmp_path + ".xml"
+            with gzip.open(tmp_path, "rb") as gz_in, open(unz_path, "wb") as f_out:
+                while True:
+                    buf = gz_in.read(262144)
+                    if not buf:
+                        break
+                    f_out.write(buf)
+            os.remove(tmp_path)
+            return unz_path
+
+        if magic[:2] == b"PK":
+            with zipfile.ZipFile(tmp_path, "r") as zf:
+                xml_names = [n for n in zf.namelist() if n.lower().endswith((".xml", ".yml"))]
+                target_member = xml_names[0] if xml_names else zf.namelist()[0]
+                unz_path = tmp_path + ".xml"
+                with zf.open(target_member, "r") as z_in, open(unz_path, "wb") as f_out:
+                    while True:
+                        buf = z_in.read(262144)
+                        if not buf:
+                            break
+                        f_out.write(buf)
+            os.remove(tmp_path)
+            return unz_path
+
+        return tmp_path
+    except Exception as e:
+        print(f"   ⚠️ [{store_name}] Не удалось скачать фид: {e}")
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        return None
+
+
+def iter_xml_feed_offers(xml_path: str, store_name: str):
+    """
+    Потоково (без переполнения памяти) разбирает YML/XML фид и отдаёт только
+    валидные полноразмерные парфюмерные предложения в наличии.
+    """
+    # Сначала соберём карту категорий (если в фиде есть <categories>), чтобы быстрее отсекать косметику
+    perfume_cat_ids: set[str] = set()
+    non_perfume_cat_ids: set[str] = set()
+
+    total_offers = 0
+    kept_offers = 0
+
+    try:
+        context = ET.iterparse(xml_path, events=("end",))
+        for _, elem in context:
+            tag = elem.tag.split("}")[-1].lower()
+
+            if tag == "category":
+                cid = (elem.attrib.get("id") or "").strip()
+                cname = (elem.text or "").strip().lower()
+                if cid and cname:
+                    if any(w in cname for w in ("парфюм", "аромат", "духи", "туалетная вода", "одеколон", "fragrance", "perfume")):
+                        perfume_cat_ids.add(cid)
+                    elif any(w in cname for w in ("макияж", "уход", "волос", "ногт", "тело", "лиц", "брит", "аксессуар", "одежд", "гигиен", "солнц", "зуб", "декор")):
+                        non_perfume_cat_ids.add(cid)
+                elem.clear()
+                continue
+
+            if tag != "offer":
+                continue
+
+            total_offers += 1
+
+            # Проверка наличия
+            avail_attr = (elem.attrib.get("available") or "true").strip().lower()
+            if avail_attr in ("false", "0", "no"):
+                elem.clear()
+                continue
+
+            name = ""
+            vendor = ""
+            model = ""
+            type_prefix = ""
+            url = ""
+            price_raw = ""
+            cat_id = ""
+            description = ""
+            params: dict[str, str] = {}
+
+            for child in elem:
+                ctag = child.tag.split("}")[-1].lower()
+                ctxt = (child.text or "").strip()
+                if not ctxt:
+                    continue
+                if ctag == "name":
+                    name = ctxt
+                elif ctag == "vendor":
+                    vendor = ctxt
+                elif ctag == "model":
+                    model = ctxt
+                elif ctag == "typeprefix":
+                    type_prefix = ctxt
+                elif ctag == "url":
+                    url = ctxt
+                elif ctag == "price":
+                    price_raw = ctxt
+                elif ctag == "categoryid":
+                    cat_id = ctxt
+                elif ctag == "description":
+                    description = ctxt[:250]
+                elif ctag == "param":
+                    pname = (child.attrib.get("name") or "").strip()
+                    if pname:
+                        params[pname] = ctxt
+
+            elem.clear()
+
+            if not price_raw or not (name or model):
+                continue
+
+            # Если категория явно не парфюмерия и в названии нет слов парфюмерии — мгновенно пропускаем
+            full_label = f"{type_prefix} {vendor} {name} {model}".strip()
+            full_lower = strip_accents(full_label).lower()
+
+            if cat_id in non_perfume_cat_ids and not any(h in full_lower for h in PERFUME_POSITIVE_HINTS):
+                continue
+
+            # Если нет ни парфюмерной категории, ни парфюмерных слов в названии/типе — пропускаем косметику
+            if cat_id not in perfume_cat_ids and not any(h in full_lower for h in PERFUME_POSITIVE_HINTS):
+                continue
+
+            # Отсекаем тестеры, пробники, отливанты, наборы, рефилы, дезодоранты, спреи для тела и косметику
+            if any(sw in full_lower for sw in STOP_WORDS):
+                continue
+
+            # Парсим цену
+            try:
+                price_clean = int(round(float(re.sub(r"[^\d.,]", "", price_raw).replace(",", "."))))
+            except Exception:
+                continue
+
+            if price_clean < 1200 or price_clean > 180000:
+                continue
+
+            # Парсим объём
+            vol_float = extract_volume_from_offer(name, model, params, description)
+            if not vol_float or vol_float < 10.0:
+                continue
+            if vol_float >= 30.0 and (price_clean < 2200 or (price_clean / vol_float) < 22.0):
+                continue
+
+            vol_str = format_vol(vol_float)
+            if not vol_str:
+                continue
+
+            clean_url = unwrap_direct_product_url(url, store_name)
+            kept_offers += 1
+            yield {
+                "store_name": store_name,
+                "vendor": vendor,
+                "name": name,
+                "model": model,
+                "full_label": full_label,
+                "volume": vol_str,
+                "price": price_clean,
+                "store_url": clean_url,
+            }
+    except Exception as e:
+        print(f"   ⚠️ [{store_name}] Ошибка разбора XML (обработано {total_offers} офферов): {e}")
+
+    print(f"   📦 [{store_name}] Всего товаров в фиде: {total_offers} | Парфюмерии в наличии после фильтров: {kept_offers}")
+
+
+# =====================================================================
+# 4. ИНДЕКСАЦИЯ БАЗЫ SUPABASE И ТОЧНОЕ СОПОСТАВЛЕНИЕ ОФФЕРОВ ФИДА
+# =====================================================================
+def fetch_all_perfumes_from_db(search_query: str = "") -> list[dict]:
+    if search_query:
+        q_clean = normalize_text(search_query)
+        q_words = [w for w in q_clean.split() if w]
+        longest_w = max(q_words, key=len) if q_words else search_query.strip()
+        res_t = safe_db(
+            supabase.table("perfumes")
+            .select("id, brand, title, price")
+            .ilike("title", f"%{longest_w}%")
+            .limit(300)
+        )
+        res_b = safe_db(
+            supabase.table("perfumes")
+            .select("id, brand, title, price")
+            .ilike("brand", f"%{longest_w}%")
+            .limit(300)
+        )
+        cands = []
+        seen = set()
+        for r in ((res_t.data if res_t and res_t.data else []) or []) + ((res_b.data if res_b and res_b.data else []) or []):
+            if r["id"] not in seen:
+                seen.add(r["id"])
+                cands.append(r)
+        return [
+            r for r in cands
+            if all(w in normalize_text(f"{r.get('brand', '')} {r.get('title', '')}") for w in q_words)
+        ]
+
+    perfumes = []
+    offset = 0
+    step = 1000
+    while True:
+        res = safe_db(
+            supabase.table("perfumes")
+            .select("id, brand, title, price")
+            .order("id")
+            .range(offset, offset + step - 1)
+        )
+        if not res or not res.data:
+            break
+        perfumes.extend(res.data)
+        if len(res.data) < step:
+            break
+        offset += step
+    return perfumes
+
+
+def build_perfume_index(perfumes: list[dict]) -> dict[str, list[dict]]:
+    by_brand: dict[str, list[dict]] = defaultdict(list)
+    for p in perfumes:
+        brand = (p.get("brand") or "").strip()
+        title = (p.get("title") or "").strip()
+        if not brand or not title:
+            continue
+        b_slug = canonical_brand_slug(brand)
+        core_tokens = get_core_title_tokens(brand, title)
+        if not core_tokens:
+            continue
+        entry = {
+            "id": str(p["id"]),
+            "brand": brand,
+            "title": title,
+            "title_norm": normalize_text(title),
+            "core_tokens": core_tokens,
+            "token_counts": Counter(core_tokens),
+            "target_conc": extract_concentration_group(title),
+            "is_male_title": any(w in normalize_text(title).split() for w in ("homme", "men", "man", "him")),
+        }
+        by_brand[b_slug].append(entry)
+    return by_brand
+
+
+def match_offer_to_perfumes(offer: dict, brand_index: dict[str, list[dict]]) -> list[str]:
+    """
+    Возвращает список ID ароматов из нашей БД, которым СТРОГО соответствует данный товар из XML-фида.
+    """
+    vendor = offer["vendor"]
+    full_label = offer["full_label"]
+    url_str = offer["store_url"]
+
+    # Определяем канонический бренд оффера
+    cand_brands: set[str] = set()
+    if vendor:
+        cand_brands.add(canonical_brand_slug(vendor))
+    # Также проверяем первые 1-3 слова названия (если <vendor> пуст или отличается)
+    label_words = normalize_text(full_label).split()
+    for n in (1, 2, 3):
+        if len(label_words) >= n:
+            cand_brands.add(canonical_brand_slug(" ".join(label_words[:n])))
+
+    candidate_perfumes: list[dict] = []
+    for cb in cand_brands:
+        if cb in brand_index:
+            candidate_perfumes.extend(brand_index[cb])
+
+    if not candidate_perfumes:
+        return []
+
+    cand_norm = normalize_text(f"{full_label} {url_str}")
+    cand_text_words = normalize_text(full_label).split()
+    cand_url_words = normalize_text(url_str).split()
+    cand_words = set(cand_norm.split())
+    cand_conc = extract_concentration_group(f"{full_label} {url_str}")
+
+    matched_ids: list[str] = []
+    for p in candidate_perfumes:
+        # 1. Все ключевые слова названия обязаны быть в товаре
+        ok_tokens = True
+        for tt in p["core_tokens"]:
+            if len(tt) <= 3:
+                if tt not in cand_words:
+                    ok_tokens = False
+                    break
+            elif len(tt) == 4:
+                if not any(w == tt or (w.startswith(tt) and len(w) <= len(tt) + 2) for w in cand_words):
+                    ok_tokens = False
+                    break
+            else:
+                if tt not in cand_norm:
+                    ok_tokens = False
+                    break
+        if not ok_tokens:
+            continue
+
+        # 2. Кратность повторяющихся слов (например, "Noir de Noir" требует 2x "noir")
+        ok_rep = True
+        for w_rep, req_cnt in p["token_counts"].items():
+            if req_cnt >= 2:
+                c_txt = sum(1 for cw in cand_text_words if cw == w_rep)
+                c_url = sum(1 for uw in cand_url_words if uw == w_rep)
+                if max(c_txt, c_url) < req_cnt:
+                    ok_rep = False
+                    break
+        if not ok_rep:
+            continue
+
+        # 3. Пол и фланкеры (чтобы "Angels' Share" НЕ путался с "Angels' Share On The Rocks", а "Noir" с "Noir Pour Femme"!)
+        if not p["is_male_title"]:
+            if re.search(r"\b(pour homme|for him|for men)\b", cand_norm):
+                continue
+        else:
+            if re.search(r"\b(pour femme|for her|for women|woman)\b", cand_norm):
+                continue
+
+        flanker_mismatch = False
+        for marker in FLANKER_MARKERS:
+            m_norm = normalize_text(marker)
+            if re.search(rf"\b{re.escape(m_norm)}\b", cand_norm) and not re.search(rf"\b{re.escape(m_norm)}\b", p["title_norm"]):
+                flanker_mismatch = True
+                break
+        if flanker_mismatch:
+            continue
+
+        # 4. Концентрация
+        if p["target_conc"] and cand_conc and cand_conc != p["target_conc"]:
+            if not ({cand_conc, p["target_conc"]} == {"edp", "parfum"}):
+                continue
+
+        matched_ids.append(p["id"])
+
+    return matched_ids
+
+
+# =====================================================================
+# 5. СИНХРОНИЗАЦИЯ С SUPABASE (ТОЛЬКО ДЛЯ МАГАЗИНОВ ИЗ ФИДОВ)
+# =====================================================================
+def sync_store_offers_to_supabase(
+    store_name: str,
+    offers_by_perfume: dict[str, dict[str, dict]],
+    checked_perfume_ids: list[str],
+):
+    """
+    Обновляет записи в `perfume_prices` СТРОГО для `store_name` (Золотое Яблоко / Рив Гош / Л'Этуаль).
+    Никогда не трогает Randewoo, Оренталь, Арома-Бутик, AllureParfum, отзывы (volume='REVIEW') и пирамиды нот!
+    """
+    if not checked_perfume_ids:
+        return
+
+    print(f"💾 [{store_name}] Сохраняем в Supabase: найдено в наличии у {len(offers_by_perfume)} ароматов из {len(checked_perfume_ids)}...")
+
+    # 1. Удаляем старые цены ЭТОГО магазина для проверяемых ароматов пачками по 150 ID
+    for i in range(0, len(checked_perfume_ids), 150):
+        chunk_ids = checked_perfume_ids[i : i + 150]
+        safe_db(
+            supabase.table("perfume_prices")
+            .delete()
+            .eq("store_name", store_name)
+            .neq("volume", "REVIEW")
+            .in_("perfume_id", chunk_ids)
+        )
+
+    # 2. Вставляем свежие цены в наличии пачками по 300 строк
+    rows_to_insert: list[dict] = []
+    for pid, vol_map in offers_by_perfume.items():
+        for vol_str, off in vol_map.items():
+            rows_to_insert.append({
+                "perfume_id": pid,
+                "store_name": store_name,
+                "volume": vol_str,
+                "price": off["price"],
+                "store_url": off["store_url"],
+            })
+
+    for i in range(0, len(rows_to_insert), 300):
+        safe_db(supabase.table("perfume_prices").insert(rows_to_insert[i : i + 300]))
+
+    # 3. Обновляем минимальную цену `perfumes.price` для всех ароматов, у которых обновились предложения
+    updated_pids = list(offers_by_perfume.keys())
+    for i in range(0, len(updated_pids), 100):
+        chunk_ids = updated_pids[i : i + 100]
+        rem_res = safe_db(
+            supabase.table("perfume_prices")
+            .select("perfume_id, price")
+            .in_("perfume_id", chunk_ids)
+            .neq("volume", "REVIEW")
+            .gt("price", 0)
+        )
+        min_by_pid: dict[str, int] = {}
+        for r in ((rem_res.data if rem_res and hasattr(rem_res, "data") else []) or []):
+            pid = str(r["perfume_id"])
+            pr = int(r.get("price") or 0)
+            if pr > 0 and (pid not in min_by_pid or pr < min_by_pid[pid]):
+                min_by_pid[pid] = pr
+        for pid, min_p in min_by_pid.items():
+            safe_db(supabase.table("perfumes").update({"price": min_p}).eq("id", pid))
+
+    print(f"   ✅ [{store_name}] Готово! Записано {len(rows_to_insert)} предложений по {len(offers_by_perfume)} ароматам.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Быстрая синхронизация цен из официальных XML/YML фидов (Золотое Яблоко, Рив Гош, Л'Этуаль)")
+    parser.add_argument("query", nargs="*", help="Необязательный фильтр для быстрого теста 1 аромата")
+    args = parser.parse_args()
+
+    search_q = " ".join(args.query).strip()
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v1.0{' (тест: ' + search_q + ')' if search_q else ''}...")
+
+    perfumes = fetch_all_perfumes_from_db(search_query=search_q)
+    if not perfumes:
+        print("⚠️ Ароматы не найдены в БД.")
+        return
+
+    print(f"📦 Загружено ароматов из Supabase для сверки: {len(perfumes)} шт.")
+    brand_index = build_perfume_index(perfumes)
+    all_checked_ids = [str(p["id"]) for p in perfumes]
+    perfume_names_by_id = {str(p["id"]): f"{p.get('brand', '')} — {p.get('title', '')}" for p in perfumes}
+
+    for store_name, feed_urls in DEFAULT_FEEDS:
+        offers_by_perfume: dict[str, dict[str, dict]] = defaultdict(dict)
+        total_valid_store_offers = 0
+
+        for f_url in feed_urls:
+            if not f_url:
+                continue
+            tmp_xml = download_feed_to_temp(f_url, store_name)
+            if not tmp_xml:
+                continue
+            try:
+                for off in iter_xml_feed_offers(tmp_xml, store_name):
+                    total_valid_store_offers += 1
+                    matched_pids = match_offer_to_perfumes(off, brand_index)
+                    for pid in matched_pids:
+                        vol_str = off["volume"]
+                        if vol_str not in offers_by_perfume[pid] or off["price"] < offers_by_perfume[pid][vol_str]["price"]:
+                            offers_by_perfume[pid][vol_str] = off
+            finally:
+                try:
+                    if os.path.exists(tmp_xml):
+                        os.remove(tmp_xml)
+                except Exception:
+                    pass
+
+        # Защита от пустого/битого фида: обновляем БД только если фид реально скачался и содержал >= 50 парфюмерных товаров!
+        if total_valid_store_offers < 50:
+            print(f"🛡️ [{store_name}] Фид не скачался или слишком мал ({total_valid_store_offers} товаров) — старые цены в БД сохранены!")
+            continue
+
+        if search_q:
+            for pid, vmap in offers_by_perfume.items():
+                summary = " | ".join(f"{v}={o['price']}₽" for v, o in sorted(vmap.items()))
+                print(f"   🎯 [{store_name}] {perfume_names_by_id.get(pid, pid)} -> {summary}")
+
+        sync_store_offers_to_supabase(store_name, offers_by_perfume, all_checked_ids)
+
+    print("\n🎉 Синхронизация официальных фидов успешно завершена!")
+
+
+if __name__ == "__main__":
+    main()
