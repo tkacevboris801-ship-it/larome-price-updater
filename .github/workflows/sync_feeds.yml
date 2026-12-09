@@ -2,9 +2,9 @@ name: Sillage Official XML Feeds Sync (GoldApple, RiveGauche, Letual)
 
 on:
   schedule:
-    # Автоматический ежедневный запуск в 05:00 UTC (08:00 по Москве — перед основным update_prices в 09:00)
+    # Автоматический ежедневный запуск в 03:25 UTC (06:25 МСК — перед update_prices в 07:35 МСК)
     # Проходит все 12 641 духов за 1–2 минуты на 1 сервере без прокси и без антибота!
-    - cron: '0 5 * * *'
+    - cron: '25 3 * * *'
   workflow_dispatch:
     inputs:
       search_query:
@@ -19,7 +19,7 @@ concurrency:
 jobs:
   sync-official-feeds:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
