@@ -3,7 +3,7 @@ name: Auto Update Perfume Prices
 on:
   schedule:
     # Автоматический ежедневный запуск в 07:00 UTC (10:00 по Москве) на 30 шардах — только Randewoo, Оренталь, Арома-Бутик и AllureParfum (30–40 минут)
-    - cron: '0 7 * * *'
+    - cron: '35 4 * * *'
   workflow_dispatch:
     inputs:
       search_query:
