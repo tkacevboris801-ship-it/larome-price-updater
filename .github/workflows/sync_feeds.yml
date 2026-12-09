@@ -32,7 +32,8 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install supabase
+          pip install supabase playwright
+          playwright install chromium
 
       - name: Run official XML/YML feeds sync
         env:
