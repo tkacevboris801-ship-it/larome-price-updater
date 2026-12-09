@@ -104,6 +104,15 @@ DEFAULT_FEEDS: list[tuple[str, list[str]]] = [
             ).strip(),
         ],
     ),
+    (
+        "Randewoo",
+        [
+            os.environ.get(
+                "FEED_RANDEWOO_URL",
+                "https://export.gdeslon.ru/uploads/exports/b9576b2a66f014b0af2dae21a25a48d23cd34a5d.xml.zip",
+            ).strip()
+        ],
+    ),
 ]
 
 
@@ -563,6 +572,8 @@ def iter_xml_feed_offers(xml_path: str, store_name: str):
             if vol_float >= 30.0 and (price_clean < 2200 or (price_clean / vol_float) < 22.0):
                 continue
 
+            if store_name == "Randewoo" and vol_float < 15.0:
+                continue
             vol_str = format_vol(vol_float)
             if not vol_str:
                 continue
