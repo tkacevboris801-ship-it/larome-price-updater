@@ -207,6 +207,24 @@ BRAND_CANONICAL_ALIASES = {
     "widianajarabia": "widian",
     "widian": "widian",
     "alexandrej": "alexandrej",
+    "tomfordbeauty": "tomford",
+    "tomford": "tomford",
+    "exnihiloparis": "exnihilo",
+    "exnihilo": "exnihilo",
+    "manceraparis": "mancera",
+    "mancera": "mancera",
+    "montaleparis": "montale",
+    "montale": "montale",
+    "diptyqueparis": "diptyque",
+    "diptyque": "diptyque",
+    "byredoparfums": "byredo",
+    "byredo": "byredo",
+    "lelabofragrances": "lelabo",
+    "lelabo": "lelabo",
+    "amouageperfumes": "amouage",
+    "amouage": "amouage",
+    "bdkparfums": "bdkparfums",
+    "bdk": "bdkparfums",
 }
 
 STOP_WORDS = (
@@ -461,17 +479,45 @@ def download_feed_to_temp(url: str, store_name: str) -> str | None:
         return None
 
 
-def iter_xml_feed_offers(xml_path: str, store_name: str):
+def iter_xml_feed_offers(xml_path: str, store_name: str, debug_query: str = ""):
     """
     Потоково (без переполнения памяти) разбирает YML/XML фид и отдаёт только
     валидные полноразмерные парфюмерные предложения в наличии.
     """
-    # Сначала соберём карту категорий (если в фиде есть <categories>), чтобы быстрее отсекать косметику
+    raw_categories: dict[str, tuple[str, str]] = {}
     perfume_cat_ids: set[str] = set()
     non_perfume_cat_ids: set[str] = set()
+    categories_resolved = False
+
+    def _resolve_categories():
+        nonlocal categories_resolved
+        if categories_resolved:
+            return
+        categories_resolved = True
+        perf_kw = ("парфюм", "аромат", "духи", "туалетная вода", "одеколон", "fragrance", "perfume", "нишев", "селектив")
+        non_perf_kw = ("макияж", "уход", "волос", "ногт", "тело", "лиц", "брит", "аксессуар", "одежд", "гигиен", "солнц", "зуб", "декор", "свеч", "диффузор")
+        for cid in raw_categories:
+            chain_names = []
+            cur = cid
+            visited = set()
+            while cur and cur in raw_categories and cur not in visited:
+                visited.add(cur)
+                cname, pid = raw_categories[cur]
+                chain_names.append(cname)
+                cur = pid
+            own_name = chain_names[0] if chain_names else ""
+            full_chain = " / ".join(chain_names)
+            if any(w in own_name for w in non_perf_kw) and not any(w in own_name for w in perf_kw):
+                non_perfume_cat_ids.add(cid)
+            elif any(w in full_chain for w in perf_kw):
+                perfume_cat_ids.add(cid)
+            elif any(w in full_chain for w in non_perf_kw):
+                non_perfume_cat_ids.add(cid)
 
     total_offers = 0
     kept_offers = 0
+    reject_stats: Counter = Counter()
+    sample_rejected: list[str] = []
 
     try:
         context = ET.iterparse(xml_path, events=("end",))
@@ -480,17 +526,23 @@ def iter_xml_feed_offers(xml_path: str, store_name: str):
 
             if tag == "category":
                 cid = (elem.attrib.get("id") or "").strip()
+                pid = (elem.attrib.get("parentId") or elem.attrib.get("parentid") or "").strip()
                 cname = (elem.text or "").strip().lower()
-                if cid and cname:
-                    if any(w in cname for w in ("парфюм", "аромат", "духи", "туалетная вода", "одеколон", "fragrance", "perfume")):
-                        perfume_cat_ids.add(cid)
-                    elif any(w in cname for w in ("макияж", "уход", "волос", "ногт", "тело", "лиц", "брит", "аксессуар", "одежд", "гигиен", "солнц", "зуб", "декор")):
-                        non_perfume_cat_ids.add(cid)
+                if cid:
+                    raw_categories[cid] = (cname, pid)
+                elem.clear()
+                continue
+
+            if tag == "categories":
+                _resolve_categories()
                 elem.clear()
                 continue
 
             if tag != "offer":
                 continue
+
+            if not categories_resolved:
+                _resolve_categories()
 
             total_offers += 1
 
@@ -542,21 +594,32 @@ def iter_xml_feed_offers(xml_path: str, store_name: str):
             elem.clear()
 
             if not price_raw or not (name or model):
+                reject_stats["no_price_or_name"] += 1
                 continue
 
-            # Если категория явно не парфюмерия и в названии нет слов парфюмерии — мгновенно пропускаем
+            # Если категория явно не парфюмерия и в названии/параметрах нет слов парфюмерии — мгновенно пропускаем
             full_label = f"{type_prefix} {vendor} {name} {model}".strip()
             full_lower = strip_accents(full_label).lower()
+            extra_hints = strip_accents(" ".join(params.values()) + " " + description[:200]).lower()
+            has_perfume_hint = any(h in full_lower for h in PERFUME_POSITIVE_HINTS) or any(
+                h in extra_hints for h in PERFUME_POSITIVE_HINTS
+            )
 
-            if cat_id in non_perfume_cat_ids and not any(h in full_lower for h in PERFUME_POSITIVE_HINTS):
+            if cat_id in non_perfume_cat_ids and not has_perfume_hint:
+                reject_stats["non_perfume_cat"] += 1
                 continue
 
-            # Если нет ни парфюмерной категории, ни парфюмерных слов в названии/типе — пропускаем косметику
-            if cat_id not in perfume_cat_ids and not any(h in full_lower for h in PERFUME_POSITIVE_HINTS):
+            # Если нет ни парфюмерной категории, ни парфюмерных слов в названии/типе/параметрах — пропускаем косметику
+            if cat_id not in perfume_cat_ids and not has_perfume_hint:
+                reject_stats["no_perfume_hint"] += 1
+                if len(sample_rejected) < 3:
+                    cname_dbg = raw_categories.get(cat_id, ("?", ""))[0]
+                    sample_rejected.append(f"no_hint: cat={cat_id}({cname_dbg}) | {full_label[:80]}")
                 continue
 
             # Отсекаем тестеры, пробники, отливанты, наборы, рефилы, дезодоранты, спреи для тела и косметику
             if any(sw in full_lower for sw in STOP_WORDS):
+                reject_stats["stop_word"] += 1
                 continue
 
             # Парсим цену (если в фиде есть акционная sale_price / promo_price ниже обычной — берём её)
@@ -567,22 +630,30 @@ def iter_xml_feed_offers(xml_path: str, store_name: str):
                     if 1200 <= sp < price_clean:
                         price_clean = sp
             except Exception:
+                reject_stats["bad_price"] += 1
                 continue
 
             if price_clean < 1200 or price_clean > 180000:
+                reject_stats["price_range"] += 1
                 continue
 
             # Парсим объём
             vol_float = extract_volume_from_offer(name, model, params, description)
             if not vol_float or vol_float < 10.0:
+                reject_stats["no_volume"] += 1
+                if len(sample_rejected) < 3 and cat_id in perfume_cat_ids:
+                    sample_rejected.append(f"no_vol: {full_label[:70]} | params={list(params.items())[:3]}")
                 continue
             if vol_float >= 30.0 and (price_clean < 2200 or (price_clean / vol_float) < 22.0):
+                reject_stats["low_price_per_ml"] += 1
                 continue
 
             if store_name == "Randewoo" and vol_float < 15.0:
+                reject_stats["randewoo_decant"] += 1
                 continue
             vol_str = format_vol(vol_float)
             if not vol_str:
+                reject_stats["invalid_vol"] += 1
                 continue
 
             clean_url = unwrap_direct_product_url(url, store_name)
@@ -601,6 +672,11 @@ def iter_xml_feed_offers(xml_path: str, store_name: str):
         print(f"   ⚠️ [{store_name}] Ошибка разбора XML (обработано {total_offers} офферов): {e}")
 
     print(f"   📦 [{store_name}] Всего товаров в фиде: {total_offers} | Парфюмерии в наличии после фильтров: {kept_offers}")
+    if kept_offers < 50 and total_offers >= 50:
+        top_reasons = ", ".join(f"{k}={v}" for k, v in reject_stats.most_common(5))
+        print(f"      🔎 [{store_name}] Причины отсева: {top_reasons} | парф. категорий: {len(perfume_cat_ids)}/{len(raw_categories)}")
+        for s in sample_rejected:
+            print(f"      🔎 [{store_name}] Пример: {s}")
 
 
 # =====================================================================
@@ -686,15 +762,23 @@ def match_offer_to_perfumes(offer: dict, brand_index: dict[str, list[dict]]) -> 
     full_label = offer["full_label"]
     url_str = offer["store_url"]
 
-    # Определяем канонический бренд оффера
+    # Определяем канонический бренд оффера (учитывая пустой <vendor>, префиксы "Парфюмерная вода ..." и суффиксы "Beauty/Parfums")
     cand_brands: set[str] = set()
     if vendor:
         cand_brands.add(canonical_brand_slug(vendor))
-    # Также проверяем первые 1-3 слова названия (если <vendor> пуст или отличается)
-    label_words = normalize_text(full_label).split()
-    for n in (1, 2, 3):
-        if len(label_words) >= n:
-            cand_brands.add(canonical_brand_slug(" ".join(label_words[:n])))
+        v_stripped = re.sub(r"\b(beauty|parfums?|perfumes?|fragrances?|paris|london|cosmetics?)\b", "", normalize_text(vendor)).strip()
+        if v_stripped:
+            cand_brands.add(canonical_brand_slug(v_stripped))
+    for field_txt in (offer.get("name") or "", offer.get("model") or "", full_label):
+        f_words = normalize_text(field_txt).split()
+        # Пропускаем ведущие служебные слова ("парфюмерная", "вода", "женская", "духи" и т.д.)
+        clean_f_words = [w for w in f_words if w not in SERVICE_WORDS]
+        for words_src in (f_words[:8], clean_f_words[:6]):
+            L = len(words_src)
+            for i in range(L):
+                for n in (1, 2, 3):
+                    if i + n <= L:
+                        cand_brands.add(canonical_brand_slug(" ".join(words_src[i : i + n])))
 
     candidate_perfumes: list[dict] = []
     for cb in cand_brands:
@@ -845,7 +929,7 @@ def main():
     args = parser.parse_args()
 
     search_q = " ".join(args.query).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v1.0{' (тест: ' + search_q + ')' if search_q else ''}...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v1.1{' (тест: ' + search_q + ')' if search_q else ''}...")
 
     perfumes = fetch_all_perfumes_from_db(search_query=search_q)
     if not perfumes:
@@ -860,6 +944,7 @@ def main():
     for store_name, feed_urls in DEFAULT_FEEDS:
         offers_by_perfume: dict[str, dict[str, dict]] = defaultdict(dict)
         total_valid_store_offers = 0
+        near_misses: list[str] = []
 
         for f_url in feed_urls:
             if not f_url:
@@ -868,9 +953,16 @@ def main():
             if not tmp_xml:
                 continue
             try:
-                for off in iter_xml_feed_offers(tmp_xml, store_name):
+                q_diag_words = [w for w in normalize_text(search_q).split() if len(w) >= 4] if search_q else []
+                for off in iter_xml_feed_offers(tmp_xml, store_name, debug_query=search_q):
                     total_valid_store_offers += 1
                     matched_pids = match_offer_to_perfumes(off, brand_index)
+                    if not matched_pids and q_diag_words and len(near_misses) < 5:
+                        hay = normalize_text(f"{off['full_label']} {off['store_url']}")
+                        if sum(1 for qw in q_diag_words if qw in hay) >= min(2, len(q_diag_words)):
+                            near_misses.append(
+                                f"vendor='{off['vendor']}' | name='{off['name'][:65]}' | {off['volume']}={off['price']}₽"
+                            )
                     for pid in matched_pids:
                         vol_str = off["volume"]
                         if vol_str not in offers_by_perfume[pid] or off["price"] < offers_by_perfume[pid][vol_str]["price"]:
@@ -891,6 +983,10 @@ def main():
             for pid, vmap in offers_by_perfume.items():
                 summary = " | ".join(f"{v}={o['price']}₽" for v, o in sorted(vmap.items()))
                 print(f"   🎯 [{store_name}] {perfume_names_by_id.get(pid, pid)} -> {summary}")
+            if not offers_by_perfume and near_misses:
+                print(f"   🔎 [{store_name}] Похожие товары в фиде (не прошли строгую сверку):")
+                for nm in near_misses:
+                    print(f"      • {nm}")
 
         sync_store_offers_to_supabase(store_name, offers_by_perfume, all_checked_ids)
 
