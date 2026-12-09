@@ -953,7 +953,16 @@ def match_offer_to_perfumes(offer: dict, brand_index: dict[str, list[dict]]) -> 
 # 4b. LIVE-ОБОГАЩЕНИЕ ВСЕХ ОБЪЁМОВ И АКТУАЛЬНЫХ ЦЕН С КАРТОЧЕК САЙТОВ
 #     (Randewoo, Рив Гош, Л'Этуаль — партнёрские XML часто отдают только 1 SKU!)
 # =====================================================================
-def _http_get_text(url: str, accept: str = "text/html,application/json,*/*", timeout: int = 12, use_proxy: bool = False) -> str | None:
+from html.parser import HTMLParser
+
+
+def _http_get_text(
+    url: str,
+    accept: str = "text/html,application/json,*/*",
+    timeout: int = 12,
+    use_proxy: bool = False,
+    referer: str = "",
+) -> tuple[int, str | None]:
     ssl_ctx = ssl.create_default_context()
     ssl_ctx.check_hostname = False
     ssl_ctx.verify_mode = ssl.CERT_NONE
@@ -963,6 +972,11 @@ def _http_get_text(url: str, accept: str = "text/html,application/json,*/*", tim
         "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
         "Accept-Encoding": "gzip, deflate",
     }
+    if referer:
+        headers["Referer"] = referer
+        parsed = urllib.parse.urlparse(referer)
+        if parsed.scheme and parsed.netloc:
+            headers["Origin"] = f"{parsed.scheme}://{parsed.netloc}"
     req = urllib.request.Request(url, headers=headers)
     handlers = [urllib.request.HTTPSHandler(context=ssl_ctx)]
     if use_proxy:
@@ -975,9 +989,81 @@ def _http_get_text(url: str, accept: str = "text/html,application/json,*/*", tim
             raw = resp.read()
             if (resp.headers.get("Content-Encoding") or "").lower() == "gzip" or raw[:2] == b"\x1f\x8b":
                 raw = gzip.decompress(raw)
-            return raw.decode("utf-8", errors="ignore")
+            return resp.status, raw.decode("utf-8", errors="ignore")
+    except urllib.error.HTTPError as he:
+        return he.code, None
     except Exception:
-        return None
+        return 0, None
+
+
+class _RandewooRowParser(HTMLParser):
+    """Извлекает текст строк вариантов (li / tr / div с productVariants) без зачёркнутых старых цен (<del>, <s>, .old-price)."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.rows: list[tuple[str, str, bool]] = []  # (clean_text, meta_price, is_disabled)
+        self._stack: list[dict] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        cls = attr_map.get("class", "").lower()
+
+        is_row = (
+            t in ("tr", "li")
+            or "productvariants__item" in cls
+            or "product-variants__item" in cls
+            or "variants-item" in cls
+            or "data-variant-id" in attr_map
+        )
+        is_old = (
+            t in ("del", "s", "strike")
+            or "old-price" in cls
+            or "price-old" in cls
+            or "old_price" in cls
+            or "strike" in cls
+        )
+        if is_row:
+            self._stack.append({
+                "depth": 1,
+                "chunks": [],
+                "meta_price": attr_map.get("data-price", ""),
+                "disabled": False,
+                "old_depth": 1 if is_old else 0,
+            })
+        elif self._stack:
+            for frame in self._stack:
+                frame["depth"] += 1
+                if frame["old_depth"] > 0 or is_old:
+                    frame["old_depth"] += 1
+                if t == "meta" and attr_map.get("itemprop", "").lower() == "price" and attr_map.get("content"):
+                    if not frame["meta_price"]:
+                        frame["meta_price"] = attr_map["content"]
+                if t == "button" and "disabled" in attr_map:
+                    frame["disabled"] = True
+
+    def handle_data(self, data: str):
+        if not self._stack or not data:
+            return
+        for frame in self._stack:
+            if frame["old_depth"] == 0:
+                frame["chunks"].append(data)
+
+    def handle_endtag(self, tag: str):
+        if not self._stack:
+            return
+        finished = []
+        for frame in self._stack:
+            if frame["old_depth"] > 0:
+                frame["old_depth"] -= 1
+            frame["depth"] -= 1
+            if frame["depth"] <= 0:
+                finished.append(frame)
+        for frame in finished:
+            self._stack.remove(frame)
+            txt = re.sub(r"\s+", " ", " ".join(frame["chunks"])).strip()
+            if txt:
+                self.rows.append((txt, frame["meta_price"], frame["disabled"]))
 
 
 def parse_randewoo_live_html(html: str, page_url: str) -> dict[str, dict]:
@@ -986,68 +1072,122 @@ def parse_randewoo_live_html(html: str, page_url: str) -> dict[str, dict]:
         return {}
     results: dict[str, dict] = {}
 
-    # Разбиваем на блоки вариантов товара (Randewoo рендерит их в <li>/<div class="...b-product-list__item..." или строках таблицы)
-    blocks = re.split(r'(?=<(?:li|div|tr)[^>]+(?:product-list__item|js-product-item|product__item|b-card__item))', html, flags=re.I)
-    if len(blocks) <= 1:
-        # Запасной разбор по строкам, содержащим «мл» и «руб»
-        blocks = re.findall(r'.{0,260}\d{2,3}\s*мл.{0,320}(?:руб|₽).{0,180}', html, flags=re.I | re.S)
+    parser = _RandewooRowParser()
+    try:
+        parser.feed(html)
+        parser.close()
+    except Exception:
+        pass
 
-    for blk in blocks:
-        text = re.sub(r"<[^>]+>", " ", blk)
-        text = re.sub(r"\s+", " ", text).strip()
-        low = strip_accents(text).lower()
-        if not text or len(text) > 900:
+    for row_txt, meta_price, is_disabled in parser.rows:
+        if is_disabled or len(row_txt) > 700:
             continue
-        if "нет в наличии" in low or "сообщить о поступлении" in low or "под заказ" in low:
-            continue
-        if re.search(r'disabled(?:="disabled"|\b)[^>]*>\s*в корзину', blk, re.I):
-            continue
-        if any(sw in low for sw in STOP_WORDS):
+        low = strip_accents(row_txt).lower()
+        if any(bad in low for bad in (
+            "нет в наличии", "распродано", "уведомить", "сообщить о", "ожидается", "под заказ",
+            "тестер", "tester", "уценка", "уценен", "поврежден", "витрин",
+            "пробник", "отливант", "распив", "миниатюра", "семпл", "сэмпл",
+            "дезодорант", "лосьон", "гель", "крем", "мыло", "рефил", "сменный",
+            "набор", "аромабокс", "aroma box", "спрей для", "для тела", "для волос",
+            "мист", "дымка", "вуаль", "после бритья"
+        )):
             continue
 
-        # Ищем объём
-        m_vol = re.search(r"\b(\d{1,3}(?:[.,]\d)?)\s*(?:мл|ml)\b", low)
-        if not m_vol:
+        row_clean = re.sub(r"[-+]?\s*\d{1,2}\s*%", " ", row_txt)
+        vol_m = re.search(r"\b(\d{1,3}(?:[.,]\d)?)\s*(?:мл|ml)\b", row_clean, re.I)
+        if not vol_m:
             continue
-        vf = float(m_vol.group(1).replace(",", "."))
+        vf = float(vol_m.group(1).replace(",", "."))
         if vf < 15.0 or vf not in VALID_VOLUMES:
             continue
         vol_str = format_vol(vf)
         if not vol_str:
             continue
 
-        # Ищем актуальную цену (приоритет: data-price / последняя цена прямо перед "руб." или "₽")
-        price_clean = 0
-        m_dp = re.search(r'data-price=["\'](\d{4,6})["\']', blk, re.I)
-        if m_dp:
-            price_clean = int(m_dp.group(1))
-        else:
-            m_rub = re.search(r"(?:^|[^\d])((?:\d{1,3}(?:[\s\u00a0]\d{3})+|\d{4,6}))\s*(?:руб\.?|₽)", text, re.I)
-            if m_rub:
-                price_clean = int(re.sub(r"\D", "", m_rub.group(1)))
+        row_joined = re.sub(r"\b(\d{1,3})[\s\xa0\u202f]+(\d{3})\b", r"\1\2", row_clean)
+        price_matches = re.findall(r"\b(\d{4,6})\s*(?:₽|руб\.?|р\.?|p\.?)", row_joined, re.I)
+        if not price_matches and meta_price:
+            m_mp = re.search(r"\b(\d{4,6})\b", str(meta_price))
+            if m_mp:
+                price_matches = [m_mp.group(1)]
 
-        if price_clean < 1500 or price_clean > 180000:
+        valid_prices = [int(p) for p in price_matches if 1500 <= int(p) <= 180000]
+        if not valid_prices:
             continue
-        if vf >= 30.0 and (price_clean < 2200 or (price_clean / vf) < 22.0):
+        min_p = min(valid_prices)
+        if vf >= 30.0 and (min_p < 2200 or (min_p / vf) < 22.0):
             continue
 
-        if vol_str not in results or price_clean < results[vol_str]["price"]:
-            results[vol_str] = {"volume": vol_str, "price": price_clean, "store_url": page_url}
+        if vol_str not in results or min_p < results[vol_str]["price"]:
+            results[vol_str] = {"volume": vol_str, "price": min_p, "store_url": page_url}
 
     return results
 
 
-def parse_rivegauche_api_json(raw_json: str, fallback_url: str) -> dict[str, dict]:
-    """Извлекает ВСЕ объёмы в наличии и актуальные цены со скидкой из SAP Hybris JSON Рив Гош."""
+def _extract_rg_item_price_and_vol(item: dict, fallback_url: str) -> tuple[str | None, int | None, str, str]:
+    """Разбирает один объект товара/варианта из SAP Hybris JSON Рив Гош -> (vol_str, price, url, variant_code)."""
+    code = str(item.get("code") or "").strip()
+    stock = item.get("stock") or {}
+    st_status = str(stock.get("stockLevelStatus") or "").lower()
+    st_level = stock.get("stockLevel")
+    if st_status == "outofstock" or (isinstance(st_level, (int, float)) and st_level <= 0 and st_status not in ("instock", "lowstock")):
+        return None, None, "", code
+
+    vol_raw = str(item.get("volume") or item.get("size") or "")
+    for q in (item.get("variantOptionQualifiers") or []):
+        if isinstance(q, dict) and any(k in str(q.get("qualifier") or q.get("name") or "").lower() for k in ("vol", "объем", "объём", "size")):
+            vol_raw = f"{vol_raw} {q.get('value') or ''}"
+    rel_url = str(item.get("url") or "")
+    full_url = f"https://rivegauche.ru{rel_url}" if rel_url.startswith("/") else (rel_url or fallback_url)
+
+    vf = extract_volume_from_offer(vol_raw, str(item.get("name") or ""), {"volume": vol_raw}, "", full_url)
+    if not vf or vf < 10.0:
+        return None, None, full_url, code
+    vol_str = format_vol(vf)
+    if not vol_str:
+        return None, None, full_url, code
+
+    prices_found = []
+    for pk in ("price", "priceData", "goldCardPrice", "discountPrice", "salePrice", "currentPrice", "basePrice"):
+        pv = item.get(pk)
+        if isinstance(pv, dict):
+            for subk in ("value", "amount", "formattedValue"):
+                if pv.get(subk) is not None:
+                    digits = re.sub(r"[^\d.,]", "", str(pv[subk])).replace(",", ".")
+                    if digits:
+                        try:
+                            prices_found.append(int(round(float(digits))))
+                        except Exception:
+                            pass
+        elif isinstance(pv, (int, float)) and pv > 0:
+            prices_found.append(int(round(float(pv))))
+    for pr_obj in (item.get("prices") or []):
+        if isinstance(pr_obj, dict) and pr_obj.get("value"):
+            try:
+                prices_found.append(int(round(float(pr_obj["value"]))))
+            except Exception:
+                pass
+    valid_prices = [p for p in prices_found if 1200 <= p <= 180000]
+    if not valid_prices:
+        return vol_str, None, full_url, code
+    min_p = min(valid_prices)
+    if vf >= 30.0 and (min_p < 2200 or (min_p / vf) < 22.0):
+        return vol_str, None, full_url, code
+    return vol_str, min_p, full_url, code
+
+
+def parse_rivegauche_api_json(
+    raw_json: str,
+    fallback_url: str,
+    fetch_variant_fn=None,
+) -> dict[str, dict]:
+    """Извлекает ВСЕ объёмы в наличии и актуальные цены со скидкой из SAP Hybris JSON Рив Гош (с дозапросом вариантов по code)."""
     try:
         data = json.loads(raw_json)
     except Exception:
         return {}
     results: dict[str, dict] = {}
-    candidates = []
-
-    # Собираем текущий продукт и все его variantOptions / volumeOptions
-    candidates.append(data)
+    candidates = [data]
     for key in ("volumeOptions", "variantOptions"):
         if isinstance(data.get(key), list):
             candidates.extend(data[key])
@@ -1058,50 +1198,34 @@ def parse_rivegauche_api_json(raw_json: str, fallback_url: str) -> dict[str, dic
             if isinstance(bo.get("options"), list):
                 candidates.extend(bo["options"])
 
+    missing_codes: list[str] = []
+    seen_codes: set[str] = set()
     for item in candidates:
         if not isinstance(item, dict):
             continue
-        stock = item.get("stock") or {}
-        st_status = str(stock.get("stockLevelStatus") or "").lower()
-        st_level = stock.get("stockLevel")
-        if st_status == "outofstock" or (isinstance(st_level, (int, float)) and st_level <= 0 and st_status != "instock"):
-            continue
+        vol_str, min_p, full_url, code = _extract_rg_item_price_and_vol(item, fallback_url)
+        if code:
+            seen_codes.add(code)
+        if vol_str and min_p:
+            if vol_str not in results or min_p < results[vol_str]["price"]:
+                results[vol_str] = {"volume": vol_str, "price": min_p, "store_url": full_url}
+        elif code and fetch_variant_fn and code not in missing_codes:
+            missing_codes.append(code)
 
-        # Объём: из поля volume / variantOptionQualifiers / url
-        vol_raw = str(item.get("volume") or item.get("size") or "")
-        for q in (item.get("variantOptionQualifiers") or []):
-            if isinstance(q, dict) and any(k in str(q.get("qualifier") or q.get("name") or "").lower() for k in ("vol", "объем", "объём", "size")):
-                vol_raw = f"{vol_raw} {q.get('value') or ''}"
-        rel_url = str(item.get("url") or "")
-        full_url = f"https://rivegauche.ru{rel_url}" if rel_url.startswith("/") else (rel_url or fallback_url)
-
-        vf = extract_volume_from_offer(vol_raw, str(item.get("name") or ""), {"volume": vol_raw}, "", full_url)
-        if not vf or vf < 10.0:
-            continue
-        vol_str = format_vol(vf)
-        if not vol_str:
-            continue
-
-        # Цена: минимальная из price / prices / goldCardPrice / discountPrice
-        prices_found = []
-        for pk in ("price", "priceData", "goldCardPrice", "discountPrice", "salePrice"):
-            pv = item.get(pk)
-            if isinstance(pv, dict) and pv.get("value"):
-                prices_found.append(int(round(float(pv["value"]))))
-            elif isinstance(pv, (int, float)) and pv > 0:
-                prices_found.append(int(round(float(pv))))
-        for pr_obj in (item.get("prices") or []):
-            if isinstance(pr_obj, dict) and pr_obj.get("value"):
-                prices_found.append(int(round(float(pr_obj["value"]))))
-        valid_prices = [p for p in prices_found if 1200 <= p <= 180000]
-        if not valid_prices:
-            continue
-        price_clean = min(valid_prices)
-        if vf >= 30.0 and (price_clean < 2200 or (price_clean / vf) < 22.0):
-            continue
-
-        if vol_str not in results or price_clean < results[vol_str]["price"]:
-            results[vol_str] = {"volume": vol_str, "price": price_clean, "store_url": full_url}
+    # В SAP Hybris Рив Гош volumeOptions часто содержит code/url без цены и stock — догружаем их карточки
+    if fetch_variant_fn and missing_codes:
+        for mcode in missing_codes[:8]:
+            v_raw = fetch_variant_fn(mcode)
+            if not v_raw:
+                continue
+            try:
+                v_data = json.loads(v_raw)
+                v_vol, v_price, v_url, _ = _extract_rg_item_price_and_vol(v_data, fallback_url)
+                if v_vol and v_price:
+                    if v_vol not in results or v_price < results[v_vol]["price"]:
+                        results[v_vol] = {"volume": v_vol, "price": v_price, "store_url": v_url}
+            except Exception:
+                pass
 
     return results
 
@@ -1169,7 +1293,7 @@ def enrich_store_offers_live(
 ):
     """
     Для Randewoo, Рив Гош и Л'Этуаль догружает все объёмы и актуальные цены напрямую с сайта/API
-    по уже найденному URL / offer_id из XML-фида. При блокировке безопасно оставляет данные из XML.
+    по уже найденному URL / offer_id из XML-фида.
     """
     if store_name not in ("Randewoo", "Рив Гош", "Л'Этуаль") or not offers_by_perfume:
         return
@@ -1177,50 +1301,77 @@ def enrich_store_offers_live(
     max_limit = int(os.environ.get("LIVE_ENRICH_LIMIT", "1500"))
     pids_to_enrich = list(offers_by_perfume.keys())
     if not is_test_mode and len(pids_to_enrich) > max_limit:
-        # В приоритете ароматы, у которых из XML нашёлся только 1 объём
         pids_to_enrich.sort(key=lambda pid: len(offers_by_perfume[pid]))
         pids_to_enrich = pids_to_enrich[:max_limit]
 
-    def _enrich_one(pid: str) -> tuple[str, dict[str, dict]]:
+    def _enrich_one(pid: str) -> tuple[str, dict[str, dict], str]:
         vmap = offers_by_perfume[pid]
         sample_off = next(iter(vmap.values()))
         s_url = sample_off.get("store_url") or ""
         offer_id = sample_off.get("offer_id") or ""
 
         if store_name == "Randewoo" and "randewoo.ru/product/" in s_url:
-            html = _http_get_text(s_url, timeout=12, use_proxy=False)
-            return pid, parse_randewoo_live_html(html or "", s_url)
+            st, html = _http_get_text(s_url, timeout=12, use_proxy=False, referer="https://randewoo.ru/")
+            if st != 200 or not html:
+                st, html = _http_get_text(s_url, timeout=12, use_proxy=True, referer="https://randewoo.ru/")
+            parsed = parse_randewoo_live_html(html or "", s_url)
+            return pid, parsed, f"HTTP={st}, html={len(html or '')}, vols={sorted(parsed.keys())}"
 
         if store_name == "Рив Гош" and offer_id:
             api_url = f"https://api.rivegauche.ru/rg/v1/newRG/products/{offer_id}?fields=FULL"
-            raw = _http_get_text(api_url, accept="application/json", timeout=10, use_proxy=False)
-            if not raw:
-                raw = _http_get_text(api_url, accept="application/json", timeout=12, use_proxy=True)
-            return pid, parse_rivegauche_api_json(raw or "", s_url)
+            use_px = False
+            st, raw = _http_get_text(api_url, accept="application/json", timeout=10, use_proxy=False, referer="https://rivegauche.ru/")
+            if st != 200 or not raw:
+                use_px = True
+                st, raw = _http_get_text(api_url, accept="application/json", timeout=12, use_proxy=True, referer="https://rivegauche.ru/")
+            if st == 200 and raw:
+                def _fetch_var(vcode: str) -> str | None:
+                    vst, vraw = _http_get_text(
+                        f"https://api.rivegauche.ru/rg/v1/newRG/products/{vcode}?fields=FULL",
+                        accept="application/json",
+                        timeout=10,
+                        use_proxy=use_px,
+                        referer="https://rivegauche.ru/",
+                    )
+                    return vraw if vst == 200 else None
+                parsed = parse_rivegauche_api_json(raw, s_url, fetch_variant_fn=_fetch_var)
+                return pid, parsed, f"API HTTP={st}, vols={sorted(parsed.keys())}"
+            return pid, {}, f"API HTTP={st}, len={len(raw or '')}"
 
         if store_name == "Л'Этуаль" and offer_id:
             api_url = f"https://www.letu.ru/s/api/product/v2/product-detail/{offer_id}?pushSite=storeMobileRU"
-            raw = _http_get_text(api_url, accept="application/json", timeout=10, use_proxy=False)
-            if not raw:
-                raw = _http_get_text(api_url, accept="application/json", timeout=12, use_proxy=True)
-            return pid, parse_letual_api_json(raw or "", s_url)
+            st, raw = _http_get_text(api_url, accept="application/json", timeout=10, use_proxy=False, referer="https://www.letu.ru/")
+            if st != 200 or not raw:
+                st, raw = _http_get_text(api_url, accept="application/json", timeout=12, use_proxy=True, referer="https://www.letu.ru/")
+            parsed = parse_letual_api_json(raw or "", s_url)
+            return pid, parsed, f"API HTTP={st}, vols={sorted(parsed.keys())}"
 
-        return pid, {}
+        return pid, {}, "skip"
 
     updated_cnt = 0
+    diag_logs: list[str] = []
     with ThreadPoolExecutor(max_workers=8) as pool:
         futs = [pool.submit(_enrich_one, pid) for pid in pids_to_enrich]
         for fut in as_completed(futs):
             try:
-                pid, live_map = fut.result()
+                pid, live_map, diag = fut.result()
+                if is_test_mode and len(diag_logs) < 3:
+                    diag_logs.append(diag)
                 if live_map:
-                    offers_by_perfume[pid] = live_map
+                    # Аккуратно мержим: обновляем цены/URL из live_map и НЕ теряем объёмы из XML, если API не вернул их
+                    merged = dict(offers_by_perfume[pid])
+                    for v_str, v_off in live_map.items():
+                        merged[v_str] = v_off
+                    offers_by_perfume[pid] = merged
                     updated_cnt += 1
             except Exception:
                 pass
 
     if is_test_mode or updated_cnt > 0:
         print(f"   ✨ [{store_name}] Live-обогащение объёмов/цен с сайта: обновлено {updated_cnt} из {len(pids_to_enrich)} ароматов.")
+        for dl in diag_logs:
+            print(f"      🔎 [{store_name}] Live: {dl}")
+
 
 # =====================================================================
 # 5. СИНХРОНИЗАЦИЯ С SUPABASE (ТОЛЬКО ДЛЯ МАГАЗИНОВ ИЗ ФИДОВ)
@@ -1294,7 +1445,7 @@ def main():
     args = parser.parse_args()
 
     search_q = " ".join(args.query).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v1.4{' (тест: ' + search_q + ')' if search_q else ''}...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v1.5{' (тест: ' + search_q + ')' if search_q else ''}...")
 
     perfumes = fetch_all_perfumes_from_db(search_query=search_q)
     if not perfumes:
