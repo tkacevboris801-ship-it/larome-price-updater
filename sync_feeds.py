@@ -323,13 +323,15 @@ def format_vol(val: float) -> str | None:
 
 def extract_concentration_group(text: str) -> str | None:
     lower = strip_accents((text or "").lower())
-    if re.search(r"\b(eau de toilette|edt|туалетная вода)\b", lower):
-        return "edt"
-    if re.search(r"\b(eau de cologne|edc|одеколон)\b", lower):
-        return "edc"
+    if re.search(r"\b(extrait de parfum|extrait|экстракт)\b", lower):
+        return "extrait"
     if re.search(r"\b(eau de parfum|edp|парфюмерная вода|парфюмированная вода)\b", lower):
         return "edp"
-    if re.search(r"\b(extrait de parfum|extrait|parfum|духи|экстракт)\b", lower):
+    if re.search(r"\b(eau de toilette|edt|туалетная вода)\b", lower):
+        return "edt"
+    if re.search(r"\b(eau de cologne|edc|cologne|одеколон)\b", lower):
+        return "edc"
+    if re.search(r"\b(parfum|духи)\b", lower):
         return "parfum"
     return None
 
@@ -342,7 +344,10 @@ def get_core_title_tokens(brand: str, title: str) -> list[str]:
 
     brand_words = set(normalize_text(brand_raw).split())
     raw_title_tokens = normalize_text(title_raw).split()
-    core = [w for w in raw_title_tokens if w not in SERVICE_WORDS and w not in brand_words]
+    core = [
+        w for w in raw_title_tokens
+        if w not in SERVICE_WORDS and w not in brand_words and not re.fullmatch(r"(?:19[5-9]\d|20[0-2]\d)", w)
+    ]
     no_col = [w for w in core if w not in OPTIONAL_COLLECTION_WORDS]
     if no_col:
         core = no_col
@@ -698,7 +703,7 @@ def iter_xml_feed_offers(xml_path: str, store_name: str, debug_query: str = ""):
         print(f"   ⚠️ [{store_name}] Ошибка разбора XML (обработано {total_offers} офферов): {e}")
 
     print(f"   📦 [{store_name}] Всего товаров в фиде: {total_offers} | Парфюмерии в наличии после фильтров: {kept_offers}")
-    if kept_offers < 50 and total_offers >= 50:
+    if kept_offers < 300 and total_offers >= 300:
         top_reasons = ", ".join(f"{k}={v}" for k, v in reject_stats.most_common(5))
         print(f"      🔎 [{store_name}] Причины отсева: {top_reasons} | парф. категорий: {len(perfume_cat_ids)}/{len(raw_categories)}")
         for s in sample_rejected:
@@ -766,17 +771,32 @@ def build_perfume_index(perfumes: list[dict]) -> dict[str, list[dict]]:
         core_tokens = get_core_title_tokens(brand, title)
         if not core_tokens:
             continue
+        t_norm = normalize_text(title)
+        t_words = t_norm.split()
+        eau_prefix = f"eau {t_words[1]}" if len(t_words) >= 2 and t_words[0] == "eau" and t_words[1] not in ("de", "d", "du", "des") else ""
         entry = {
             "id": str(p["id"]),
             "brand": brand,
             "title": title,
-            "title_norm": normalize_text(title),
+            "title_norm": t_norm,
+            "eau_prefix": eau_prefix,
             "core_tokens": core_tokens,
             "token_counts": Counter(core_tokens),
             "target_conc": extract_concentration_group(title),
-            "is_male_title": any(w in normalize_text(title).split() for w in ("homme", "men", "man", "him")),
+            "sibling_concs": set(),
+            "is_male_title": any(w in t_words for w in ("homme", "men", "man", "him")),
         }
         by_brand[b_slug].append(entry)
+
+    # Для каждой линейки (бренд + базовые токены) собираем концентрации «соседних» фланкеров
+    for b_slug, entries in by_brand.items():
+        fam_concs: dict[tuple[str, tuple[str, ...]], set[str]] = defaultdict(set)
+        for e in entries:
+            if e["target_conc"]:
+                fam_concs[(e["eau_prefix"], tuple(sorted(e["core_tokens"])))].add(e["target_conc"])
+        for e in entries:
+            e["sibling_concs"] = fam_concs[(e["eau_prefix"], tuple(sorted(e["core_tokens"])))]
+
     return by_brand
 
 
@@ -873,9 +893,26 @@ def match_offer_to_perfumes(offer: dict, brand_index: dict[str, list[dict]]) -> 
         if flanker_mismatch:
             continue
 
-        # 4. Концентрация
-        if p["target_conc"] and cand_conc and cand_conc != p["target_conc"]:
-            if not ({cand_conc, p["target_conc"]} == {"edp", "parfum"}):
+        # 3b. Защита классических линеек с префиксом "Eau <слово>" (например, "Eau Sauvage" != "Sauvage")
+        title_words = p["title_norm"].split()
+        if len(title_words) >= 2 and title_words[0] == "eau" and title_words[1] not in ("de", "d", "du", "des"):
+            eau_pair = f"eau {title_words[1]}"
+            if not re.search(rf"\b{re.escape(eau_pair)}\b", cand_norm):
+                continue
+        else:
+            if p["core_tokens"]:
+                eau_conflict = f"eau {p['core_tokens'][0]}"
+                if re.search(rf"\b{re.escape(eau_conflict)}\b", cand_norm) and eau_conflict not in p["title_norm"]:
+                    continue
+
+        # 4. Строгая проверка концентрации (чтобы Sauvage EDP, Sauvage Parfum, Sauvage Extrait и Eau Sauvage Cologne не смешивались!)
+        if p["target_conc"]:
+            if not cand_conc or cand_conc != p["target_conc"]:
+                continue
+        else:
+            # Если у этого базового аромата в БД есть отдельные фланкеры с явной концентрацией (например, EDP / Parfum / Extrait / Cologne),
+            # не отдаём их цены базовой версии; но если фланкер уникальный (как Sauvage Elixir), его духи/EDP проходят!
+            if cand_conc and cand_conc in p["sibling_concs"]:
                 continue
 
         matched_ids.append(p["id"])
@@ -955,7 +992,7 @@ def main():
     args = parser.parse_args()
 
     search_q = " ".join(args.query).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v1.2{' (тест: ' + search_q + ')' if search_q else ''}...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v1.3{' (тест: ' + search_q + ')' if search_q else ''}...")
 
     perfumes = fetch_all_perfumes_from_db(search_query=search_q)
     if not perfumes:
@@ -1001,7 +1038,7 @@ def main():
                     pass
 
         # Защита от пустого/битого фида: обновляем БД только если фид реально скачался и содержал >= 50 парфюмерных товаров!
-        if total_valid_store_offers < 50:
+        if total_valid_store_offers < 300:
             print(f"🛡️ [{store_name}] Фид не скачался или слишком мал ({total_valid_store_offers} товаров) — старые цены в БД сохранены!")
             continue
 
