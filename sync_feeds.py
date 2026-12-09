@@ -243,7 +243,7 @@ OPTIONAL_COLLECTION_WORDS = {
 }
 
 FLANKER_MARKERS = (
-    "pour femme", "pour homme", "anthracite", "on the rocks", "l'eau", "leau",
+    "noir de noir", "pour femme", "pour homme", "anthracite", "on the rocks", "l'eau", "leau",
     "capri in love", "capri", "love is love", "eau intense", "eau fraiche",
     "eau vive", "eau tendre", "for her", "for him", "for women", "for men",
     "intense", "intenso", "intensite", "elixir", "absolu", "absolute", "absolue",
@@ -506,6 +506,7 @@ def iter_xml_feed_offers(xml_path: str, store_name: str):
             type_prefix = ""
             url = ""
             price_raw = ""
+            sale_price_raw = ""
             cat_id = ""
             description = ""
             params: dict[str, str] = {}
@@ -527,6 +528,8 @@ def iter_xml_feed_offers(xml_path: str, store_name: str):
                     url = ctxt
                 elif ctag == "price":
                     price_raw = ctxt
+                elif ctag in ("sale_price", "saleprice", "promo_price", "promoprice", "discount_price", "price_promo"):
+                    sale_price_raw = ctxt
                 elif ctag == "categoryid":
                     cat_id = ctxt
                 elif ctag == "description":
@@ -556,9 +559,13 @@ def iter_xml_feed_offers(xml_path: str, store_name: str):
             if any(sw in full_lower for sw in STOP_WORDS):
                 continue
 
-            # Парсим цену
+            # Парсим цену (если в фиде есть акционная sale_price / promo_price ниже обычной — берём её)
             try:
                 price_clean = int(round(float(re.sub(r"[^\d.,]", "", price_raw).replace(",", "."))))
+                if sale_price_raw:
+                    sp = int(round(float(re.sub(r"[^\d.,]", "", sale_price_raw).replace(",", "."))))
+                    if 1200 <= sp < price_clean:
+                        price_clean = sp
             except Exception:
                 continue
 
@@ -723,13 +730,17 @@ def match_offer_to_perfumes(offer: dict, brand_index: dict[str, list[dict]]) -> 
         if not ok_tokens:
             continue
 
-        # 2. Кратность повторяющихся слов (например, "Noir de Noir" требует 2x "noir")
+        # 2. Кратность повторяющихся слов (например, "Noir de Noir" требует 2x "noir" ВНУТРИ одного поля — name, model или url,
+        #    а не сумму name="TOM FORD Noir" + model="Noir"!)
         ok_rep = True
+        name_words_only = normalize_text(offer.get("name") or "").split()
+        model_words_only = normalize_text(offer.get("model") or "").split()
         for w_rep, req_cnt in p["token_counts"].items():
             if req_cnt >= 2:
-                c_txt = sum(1 for cw in cand_text_words if cw == w_rep)
+                c_name = sum(1 for cw in name_words_only if cw == w_rep)
+                c_model = sum(1 for cw in model_words_only if cw == w_rep)
                 c_url = sum(1 for uw in cand_url_words if uw == w_rep)
-                if max(c_txt, c_url) < req_cnt:
+                if max(c_name, c_model, c_url) < req_cnt:
                     ok_rep = False
                     break
         if not ok_rep:
