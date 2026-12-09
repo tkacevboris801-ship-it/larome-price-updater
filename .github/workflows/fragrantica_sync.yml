@@ -2,16 +2,22 @@ name: Sillage Fragrantica Notes & Reviews Sync
 
 on:
   schedule:
-    # Запускается автоматически каждый день в 03:30 UTC (06:30 утра по Москве, чтобы не делить очередь с update_prices) на 25 шардах
-    - cron: '17 1 * * *'
+    # Вт и Пт в 02:00 UTC (05:00 МСК) — сразу после импорта новых духов (03:00 МСК)
+    # и за 3+ часа до картинок нот (07:30 МСК) и фидов цен (08:00 МСК)
+    - cron: '0 2 * * 2,5'
   workflow_dispatch:
     inputs:
       search_query:
-        description: 'Быстрый тест 1 аромата за 30 сек (например: Tom Ford Noir de Noir). Оставь пустым для обновления всей базы!'
+        description: 'Быстрый тест 1 аромата за 30 сек (например: Tom Ford Noir de Noir). Оставь пустым для обновления базы!'
         required: false
         default: ''
+      force_all:
+        description: 'Переобновить ВСЕ ароматы заново (false = только те, у кого ещё нет 3-уровневой пирамиды)'
+        type: boolean
+        required: false
+        default: false
       batch_size:
-        description: 'Ароматов на 1 шард (25 x 550 = 13750 духов за один запуск)'
+        description: 'Ароматов на 1 шард (25 x 550 = 13750 духов)'
         required: false
         default: '550'
 
@@ -45,13 +51,13 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           RU_PROXY: ${{ secrets.RU_PROXY }}
         run: |
-          echo "🎯 Быстрое обновление пирамиды и ВСЕХ отзывов с Fragrantica по запросу: ${{ github.event.inputs.search_query }}"
+          echo "🎯 Быстрое обновление пирамиды и отзывов по запросу: ${{ github.event.inputs.search_query }}"
           xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python sync_fragrantica.py "${{ github.event.inputs.search_query }}" --workers 1
 
   sync-fragrantica-shard:
     if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.search_query == '' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 70
     strategy:
       fail-fast: false
       matrix:
@@ -80,5 +86,9 @@ jobs:
         run: |
           BATCH="${{ github.event.inputs.batch_size || '550' }}"
           OFFSET=$(( ${{ matrix.shard }} * BATCH ))
-          echo "🌿 Запуск шарда #${{ matrix.shard }}: offset=$OFFSET, limit=$BATCH"
-          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python sync_fragrantica.py --offset "$OFFSET" --limit "$BATCH" --workers 4
+          EXTRA_FLAGS="--only-missing"
+          if [ "${{ github.event.inputs.force_all }}" = "true" ]; then
+            EXTRA_FLAGS=""
+          fi
+          echo "🌿 Запуск шарда #${{ matrix.shard }}: offset=$OFFSET, limit=$BATCH $EXTRA_FLAGS"
+          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python sync_fragrantica.py --offset "$OFFSET" --limit "$BATCH" --workers 4 $EXTRA_FLAGS
