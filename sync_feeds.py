@@ -1130,7 +1130,17 @@ def _extract_rg_item_price_and_vol(item: dict, fallback_url: str) -> tuple[str |
     stock = item.get("stock") or {}
     st_status = str(stock.get("stockLevelStatus") or "").lower()
     st_level = stock.get("stockLevel")
-    if st_status == "outofstock" or (isinstance(st_level, (int, float)) and st_level <= 0 and st_status not in ("instock", "lowstock")):
+    pickup_ok = bool(
+        item.get("availableForPickup")
+        or item.get("isAvailableInStores")
+        or item.get("pickupAvailable")
+        or (item.get("storeCount") or 0) > 0
+    )
+    is_out = (
+        st_status == "outofstock"
+        or (isinstance(st_level, (int, float)) and st_level <= 0 and st_status not in ("instock", "lowstock"))
+    )
+    if is_out and not pickup_ok:
         return None, None, "", code
 
     vol_raw = str(item.get("volume") or item.get("size") or "")
@@ -1176,45 +1186,64 @@ def _extract_rg_item_price_and_vol(item: dict, fallback_url: str) -> tuple[str |
     return vol_str, min_p, full_url, code
 
 
+def _collect_rg_variant_dicts(obj, out: list[dict], depth: int = 0):
+    """Рекурсивно находит все вложенные объекты вариантов товара в JSON Рив Гош."""
+    if depth > 6:
+        return
+    if isinstance(obj, dict):
+        if obj.get("code") and (obj.get("url") or obj.get("volume") or obj.get("variantOptionQualifiers") or obj.get("price") or obj.get("prices")):
+            out.append(obj)
+        for k, v in obj.items():
+            if k in ("categories", "breadcrumbs", "reviews", "images", "classifications", "description"):
+                continue
+            if isinstance(v, (dict, list)):
+                _collect_rg_variant_dicts(v, out, depth + 1)
+    elif isinstance(obj, list):
+        for el in obj[:40]:
+            if isinstance(el, (dict, list)):
+                _collect_rg_variant_dicts(el, out, depth + 1)
+
+
 def parse_rivegauche_api_json(
     raw_json: str,
     fallback_url: str,
     fetch_variant_fn=None,
 ) -> dict[str, dict]:
-    """Извлекает ВСЕ объёмы в наличии и актуальные цены со скидкой из SAP Hybris JSON Рив Гош (с дозапросом вариантов по code)."""
+    """Извлекает ВСЕ объёмы в наличии и актуальные цены со скидкой из SAP Hybris JSON Рив Гош."""
     try:
         data = json.loads(raw_json)
     except Exception:
         return {}
     results: dict[str, dict] = {}
-    candidates = [data]
-    for key in ("volumeOptions", "variantOptions"):
-        if isinstance(data.get(key), list):
-            candidates.extend(data[key])
-    for bo in (data.get("baseOptions") or []):
-        if isinstance(bo, dict):
-            if isinstance(bo.get("selected"), dict):
-                candidates.append(bo["selected"])
-            if isinstance(bo.get("options"), list):
-                candidates.extend(bo["options"])
+    candidates: list[dict] = []
+    _collect_rg_variant_dicts(data, candidates)
+
+    base_code = str(data.get("baseProduct") or "").strip()
+    if base_code and fetch_variant_fn and base_code != str(data.get("code") or ""):
+        b_raw = fetch_variant_fn(base_code)
+        if b_raw:
+            try:
+                _collect_rg_variant_dicts(json.loads(b_raw), candidates)
+            except Exception:
+                pass
 
     missing_codes: list[str] = []
-    seen_codes: set[str] = set()
+    resolved_codes: set[str] = set()
     for item in candidates:
-        if not isinstance(item, dict):
-            continue
         vol_str, min_p, full_url, code = _extract_rg_item_price_and_vol(item, fallback_url)
-        if code:
-            seen_codes.add(code)
         if vol_str and min_p:
+            if code:
+                resolved_codes.add(code)
             if vol_str not in results or min_p < results[vol_str]["price"]:
                 results[vol_str] = {"volume": vol_str, "price": min_p, "store_url": full_url}
-        elif code and fetch_variant_fn and code not in missing_codes:
-            missing_codes.append(code)
+        elif code and fetch_variant_fn and code not in resolved_codes and code not in missing_codes:
+            if re.fullmatch(r"\d{5,9}", code):
+                missing_codes.append(code)
 
-    # В SAP Hybris Рив Гош volumeOptions часто содержит code/url без цены и stock — догружаем их карточки
     if fetch_variant_fn and missing_codes:
-        for mcode in missing_codes[:8]:
+        for mcode in missing_codes[:10]:
+            if mcode in resolved_codes:
+                continue
             v_raw = fetch_variant_fn(mcode)
             if not v_raw:
                 continue
@@ -1222,6 +1251,7 @@ def parse_rivegauche_api_json(
                 v_data = json.loads(v_raw)
                 v_vol, v_price, v_url, _ = _extract_rg_item_price_and_vol(v_data, fallback_url)
                 if v_vol and v_price:
+                    resolved_codes.add(mcode)
                     if v_vol not in results or v_price < results[v_vol]["price"]:
                         results[v_vol] = {"volume": v_vol, "price": v_price, "store_url": v_url}
             except Exception:
@@ -1286,6 +1316,67 @@ def parse_letual_api_json(raw_json: str, fallback_url: str) -> dict[str, dict]:
     return results
 
 
+def _enrich_randewoo_with_browser(
+    pids_to_enrich: list[str],
+    offers_by_perfume: dict[str, dict[str, dict]],
+    is_test_mode: bool = False,
+) -> tuple[int, list[str]]:
+    """
+    Загружает карточки randewoo.ru через headless-браузер (страница требует JS для рендера таблицы объёмов)
+    и извлекает все полноразмерные объёмы (>= 15 мл) и точные цены со скидкой.
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        return 0, ["Playwright не установлен — обновляй Randewoo через sync_feeds.yml"]
+
+    updated_cnt = 0
+    diag_logs: list[str] = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
+        context = browser.new_context(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            locale="ru-RU",
+            viewport={"width": 1366, "height": 900},
+        )
+        page = context.new_page()
+        page.route(
+            "**/*",
+            lambda route: route.abort()
+            if route.request.resource_type in ("image", "media", "font")
+            else route.continue_(),
+        )
+
+        rw_limit = len(pids_to_enrich) if is_test_mode else int(os.environ.get("RANDEWOO_LIVE_LIMIT", "400"))
+        for pid in pids_to_enrich[:rw_limit]:
+            sample_off = next(iter(offers_by_perfume[pid].values()))
+            s_url = sample_off.get("store_url") or ""
+            if "randewoo.ru/product/" not in s_url:
+                continue
+            try:
+                page.goto(s_url, wait_until="domcontentloaded", timeout=25000)
+                try:
+                    page.wait_for_selector(
+                        ".b-productVariants__item, .product-variants__item, li[data-variant-id], .s-product__variants-item",
+                        timeout=12000,
+                    )
+                except Exception:
+                    page.wait_for_timeout(3500)
+                html = page.content()
+                parsed = parse_randewoo_live_html(html, s_url)
+                if is_test_mode and len(diag_logs) < 3:
+                    diag_logs.append(f"Browser html={len(html)}, vols={sorted(parsed.keys())}")
+                if parsed:
+                    offers_by_perfume[pid] = parsed
+                    updated_cnt += 1
+            except Exception as e:
+                if is_test_mode and len(diag_logs) < 3:
+                    diag_logs.append(f"Browser ERR: {str(e)[:90]}")
+
+        browser.close()
+    return updated_cnt, diag_logs
+
+
 def enrich_store_offers_live(
     store_name: str,
     offers_by_perfume: dict[str, dict[str, dict]],
@@ -1304,18 +1395,19 @@ def enrich_store_offers_live(
         pids_to_enrich.sort(key=lambda pid: len(offers_by_perfume[pid]))
         pids_to_enrich = pids_to_enrich[:max_limit]
 
+    if store_name == "Randewoo":
+        updated_cnt, diag_logs = _enrich_randewoo_with_browser(pids_to_enrich, offers_by_perfume, is_test_mode=is_test_mode)
+        if is_test_mode or updated_cnt > 0:
+            print(f"   ✨ [Randewoo] Live-обогащение объёмов/цен с сайта: обновлено {updated_cnt} из {len(pids_to_enrich)} ароматов.")
+            for dl in diag_logs:
+                print(f"      🔎 [Randewoo] Live: {dl}")
+        return
+
     def _enrich_one(pid: str) -> tuple[str, dict[str, dict], str]:
         vmap = offers_by_perfume[pid]
         sample_off = next(iter(vmap.values()))
         s_url = sample_off.get("store_url") or ""
         offer_id = sample_off.get("offer_id") or ""
-
-        if store_name == "Randewoo" and "randewoo.ru/product/" in s_url:
-            st, html = _http_get_text(s_url, timeout=12, use_proxy=False, referer="https://randewoo.ru/")
-            if st != 200 or not html:
-                st, html = _http_get_text(s_url, timeout=12, use_proxy=True, referer="https://randewoo.ru/")
-            parsed = parse_randewoo_live_html(html or "", s_url)
-            return pid, parsed, f"HTTP={st}, html={len(html or '')}, vols={sorted(parsed.keys())}"
 
         if store_name == "Рив Гош" and offer_id:
             api_url = f"https://api.rivegauche.ru/rg/v1/newRG/products/{offer_id}?fields=FULL"
@@ -1335,7 +1427,14 @@ def enrich_store_offers_live(
                     )
                     return vraw if vst == 200 else None
                 parsed = parse_rivegauche_api_json(raw, s_url, fetch_variant_fn=_fetch_var)
-                return pid, parsed, f"API HTTP={st}, vols={sorted(parsed.keys())}"
+                extra = ""
+                if is_test_mode:
+                    try:
+                        jobj = json.loads(raw)
+                        extra = f", base={jobj.get('baseProduct')}, keys={[k for k in jobj.keys() if 'var' in k.lower() or 'opt' in k.lower() or 'vol' in k.lower()][:6]}"
+                    except Exception:
+                        pass
+                return pid, parsed, f"API HTTP={st}, vols={sorted(parsed.keys())}{extra}"
             return pid, {}, f"API HTTP={st}, len={len(raw or '')}"
 
         if store_name == "Л'Этуаль" and offer_id:
@@ -1358,7 +1457,6 @@ def enrich_store_offers_live(
                 if is_test_mode and len(diag_logs) < 3:
                     diag_logs.append(diag)
                 if live_map:
-                    # Аккуратно мержим: обновляем цены/URL из live_map и НЕ теряем объёмы из XML, если API не вернул их
                     merged = dict(offers_by_perfume[pid])
                     for v_str, v_off in live_map.items():
                         merged[v_str] = v_off
@@ -1445,7 +1543,7 @@ def main():
     args = parser.parse_args()
 
     search_q = " ".join(args.query).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v1.5{' (тест: ' + search_q + ')' if search_q else ''}...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v1.6{' (тест: ' + search_q + ')' if search_q else ''}...")
 
     perfumes = fetch_all_perfumes_from_db(search_query=search_q)
     if not perfumes:
