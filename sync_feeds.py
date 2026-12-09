@@ -377,26 +377,45 @@ def unwrap_direct_product_url(raw_url: str, store_name: str) -> str:
     return u.split("?")[0] if any(d in u.lower() for d in ("goldapple.ru", "rivegauche.ru", "letu.ru", "randewoo.ru")) else u
 
 
-def extract_volume_from_offer(name: str, model: str, params: dict[str, str], description: str = "") -> float | None:
-    # 1. Приоритет — явный <param name="Объем"> / <param name="Объём"> / <param name="volume">
+OZ_TO_ML = {
+    "0.5": 15.0, "1": 30.0, "1.0": 30.0, "1.2": 35.0, "1.3": 40.0,
+    "1.6": 50.0, "1.7": 50.0, "2": 60.0, "2.0": 60.0, "2.5": 75.0,
+    "2.7": 80.0, "3": 90.0, "3.0": 90.0, "3.3": 100.0, "3.4": 100.0,
+    "4.2": 125.0, "5": 150.0, "5.0": 150.0, "6.7": 200.0, "6.8": 200.0,
+}
+
+
+def extract_volume_from_offer(
+    name: str,
+    model: str,
+    params: dict[str, str],
+    description: str = "",
+    url: str = "",
+) -> float | None:
+    # 1. Приоритет — явный <param name="Объем"> / <volume> / <size>
     for pk, pv in params.items():
         pk_low = pk.lower()
-        if any(w in pk_low for w in ("объем", "объём", "volume", "размер", "вес")):
+        if any(w in pk_low for w in ("объем", "объём", "volume", "размер", "вес", "size")):
             m = re.search(r"\b(\d{1,3}(?:[.,]\d)?)\s*(?:мл|ml)?\b", pv, re.I)
             if m:
                 vf = float(m.group(1).replace(",", "."))
                 if vf in VALID_VOLUMES:
                     return vf
 
-    # 2. Из названия / модели товара
-    for txt in (name, model, description[:200]):
+    # 2. Из названия, модели, ПОЛНОГО описания и URL (с поддержкой мл/ml и fl.oz)
+    for txt in (name, model, description, url):
         if not txt:
             continue
-        m = re.search(r"\b(\d{1,3}(?:[.,]\d)?)\s*(?:мл|ml)\b", txt, re.I)
+        m = re.search(r"(?:^|[^\d])(\d{1,3}(?:[.,]\d)?)\s*[-_]?\s*(?:мл|ml)(?:\b|$|[^a-zа-я])", txt, re.I)
         if m:
             vf = float(m.group(1).replace(",", "."))
             if vf in VALID_VOLUMES:
                 return vf
+        m_oz = re.search(r"\b(\d(?:[.,]\d)?)\s*(?:fl\.?\s*)?oz\b", txt, re.I)
+        if m_oz:
+            oz_key = m_oz.group(1).replace(",", ".")
+            if oz_key in OZ_TO_ML:
+                return OZ_TO_ML[oz_key]
     return None
 
 
@@ -562,12 +581,14 @@ def iter_xml_feed_offers(xml_path: str, store_name: str, debug_query: str = ""):
             cat_id = ""
             description = ""
             params: dict[str, str] = {}
+            child_tags: list[str] = []
 
             for child in elem:
                 ctag = child.tag.split("}")[-1].lower()
                 ctxt = (child.text or "").strip()
                 if not ctxt:
                     continue
+                child_tags.append(ctag)
                 if ctag == "name":
                     name = ctxt
                 elif ctag == "vendor":
@@ -585,7 +606,9 @@ def iter_xml_feed_offers(xml_path: str, store_name: str, debug_query: str = ""):
                 elif ctag == "categoryid":
                     cat_id = ctxt
                 elif ctag == "description":
-                    description = ctxt[:250]
+                    description = ctxt[:2500]
+                elif ctag in ("volume", "size", "weight", "sales_notes"):
+                    params[ctag] = ctxt
                 elif ctag == "param":
                     pname = (child.attrib.get("name") or "").strip()
                     if pname:
@@ -638,11 +661,14 @@ def iter_xml_feed_offers(xml_path: str, store_name: str, debug_query: str = ""):
                 continue
 
             # Парсим объём
-            vol_float = extract_volume_from_offer(name, model, params, description)
+            vol_float = extract_volume_from_offer(name, model, params, description, url)
             if not vol_float or vol_float < 10.0:
                 reject_stats["no_volume"] += 1
                 if len(sample_rejected) < 3 and cat_id in perfume_cat_ids:
-                    sample_rejected.append(f"no_vol: {full_label[:70]} | params={list(params.items())[:3]}")
+                    desc_snip = re.sub(r"\s+", " ", description)[:100]
+                    sample_rejected.append(
+                        f"no_vol: {full_label[:60]} | tags={sorted(set(child_tags))} | desc='{desc_snip}' | url='{url[:70]}'"
+                    )
                 continue
             if vol_float >= 30.0 and (price_clean < 2200 or (price_clean / vol_float) < 22.0):
                 reject_stats["low_price_per_ml"] += 1
@@ -929,7 +955,7 @@ def main():
     args = parser.parse_args()
 
     search_q = " ".join(args.query).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v1.1{' (тест: ' + search_q + ')' if search_q else ''}...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v1.2{' (тест: ' + search_q + ')' if search_q else ''}...")
 
     perfumes = fetch_all_perfumes_from_db(search_query=search_q)
     if not perfumes:
