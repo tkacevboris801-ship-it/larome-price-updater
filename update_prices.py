@@ -2836,8 +2836,9 @@ async def parse_aromabutik_or_orental(
                         continue
                     await page.wait_for_timeout(900)
             except Exception as nav_err:
-                print(f"    ⚠️ [{store_name}] Таймаут/ошибка перехода на {product_url}: {nav_err}")
-                saw_antibot_challenge = True
+                if "ERR_HTTP_RESPONSE_CODE_FAILURE" not in str(nav_err):
+                    print(f"    ⚠️ [{store_name}] Таймаут/ошибка перехода на {product_url}: {nav_err}")
+                    saw_antibot_challenge = True
                 continue
 
             if store_key in ("aromabutik", "allureparfum"):
@@ -3520,33 +3521,35 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
         best_pyramid = None
         all_scraped_reviews = []
 
-        # 1. Randewoo (работает напрямую без прокси)
-        if is_store_on_cooldown("randewoo"):
-            r_status, r_offers, r_pyramid, r_reviews = STATUS_BLOCKED, [], None, []
-        else:
-            r_status, r_offers, r_pyramid, r_reviews = await parse_randewoo(
-                page, brand, title, encoded_plus, known_urls.get("Randewoo"), target_conc=target_conc
-            )
-            if r_status == STATUS_NOT_FOUND and known_urls.get("Randewoo"):
+        # 1. Randewoo теперь обновляется из официального XML-фида «Где Слон» в sync_feeds.py (08:00 МСК),
+        # поэтому пропускаем его браузерный парсинг в update_prices.py (резервный флаг ENABLE_BROWSER_FEED_STORES=1)
+        if os.environ.get('ENABLE_BROWSER_FEED_STORES', '0') == '1':
+            if is_store_on_cooldown("randewoo"):
+                r_status, r_offers, r_pyramid, r_reviews = STATUS_BLOCKED, [], None, []
+            else:
                 r_status, r_offers, r_pyramid, r_reviews = await parse_randewoo(
-                    page, brand, title, encoded_plus, None, target_conc=target_conc
+                    page, brand, title, encoded_plus, known_urls.get("Randewoo"), target_conc=target_conc
                 )
-            record_store_status("randewoo", r_status)
+                if r_status == STATUS_NOT_FOUND and known_urls.get("Randewoo"):
+                    r_status, r_offers, r_pyramid, r_reviews = await parse_randewoo(
+                        page, brand, title, encoded_plus, None, target_conc=target_conc
+                    )
+                record_store_status("randewoo", r_status)
 
-        if r_status == STATUS_FOUND:
-            found_offers.extend(r_offers)
-        elif r_status == STATUS_NOT_FOUND:
-            confirmed_not_found_stores.append("Randewoo")
-        else:
-            blocked_stores.append("Randewoo")
+            if r_status == STATUS_FOUND:
+                found_offers.extend(r_offers)
+            elif r_status == STATUS_NOT_FOUND:
+                confirmed_not_found_stores.append("Randewoo")
+            else:
+                blocked_stores.append("Randewoo")
 
-        if r_pyramid:
-            best_pyramid = r_pyramid
-        if r_reviews:
-            all_scraped_reviews.extend(r_reviews)
+            if r_pyramid:
+                best_pyramid = r_pyramid
+            if r_reviews:
+                all_scraped_reviews.extend(r_reviews)
 
-        if low_cpu:
-            await asyncio.sleep(0.4)
+            if low_cpu:
+                await asyncio.sleep(0.4)
 
         # 2. НОВЫЕ ПРОВЕРЕННЫЕ МАГАЗИНЫ (Оренталь, Арома-Бутик, AllureParfum)
         # Вызываем их СРАЗУ после Randewoo (ДО Золотого Яблока и Л'Этуаль), пока туннель прокси 100% свободен
@@ -3914,7 +3917,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v67.1 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v68.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
