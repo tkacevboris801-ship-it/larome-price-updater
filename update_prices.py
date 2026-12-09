@@ -2900,26 +2900,31 @@ async def parse_aromabutik_or_orental(
                             if (!t || t.length > 24) continue;
                             if (badWords.some(bw => t.includes(bw))) continue;
                             const m = t.match(/^(\d{1,3}(?:[.,]\d)?)\s*(?:мл|ml)$/i);
-                            if (m) out.push(m[1].replace(',', '.') + ' мл');
+                            if (m) {
+                                const vNum = parseFloat(m[1].replace(',', '.'));
+                                if (vNum >= 15) out.push(m[1].replace(',', '.') + ' мл');
+                            }
                         }
                         return out;
                     }"""
                 )
                 allowed_ml_set = set(explicit_ml_labels or [])
-                for ro in raw_or_offers:
-                    v_label = ro["volume"].lower().strip()
-                    m_v = re.match(r"^(\d+(?:[.,]\d+)?)", v_label)
-                    vf = float(m_v.group(1).replace(",", ".")) if m_v else 50.0
-                    if vf < 15.0 or ro["price"] < 2200 or (vf >= 30.0 and (ro["price"] / vf) < 25.0):
-                        continue
-                    if allowed_ml_set and v_label not in allowed_ml_set:
-                        continue
-                    collected_offers.append(ro)
-                pill_offers = await extract_orental_volume_pills_only(page, base_product_url)
-                seen_or_v = {o["volume"] for o in collected_offers}
-                for po in pill_offers:
-                    if po["volume"] not in seen_or_v:
-                        if not allowed_ml_set or po["volume"].lower().strip() in allowed_ml_set:
+                # Если на карточке Оренталь вообще нет ни одной кнопки полноразмерного флакона (>=15 мл),
+                # значит в наличии только отливанты/сэмплы (5 мл, 10 мл) — НИКОГДА не записываем их как 50 мл!
+                if allowed_ml_set:
+                    for ro in raw_or_offers:
+                        v_label = ro["volume"].lower().strip()
+                        m_v = re.match(r"^(\d+(?:[.,]\d+)?)", v_label)
+                        vf = float(m_v.group(1).replace(",", ".")) if m_v else 50.0
+                        if vf < 15.0 or ro["price"] < 2200 or (vf >= 30.0 and (ro["price"] / vf) < 25.0):
+                            continue
+                        if v_label not in allowed_ml_set:
+                            continue
+                        collected_offers.append(ro)
+                    pill_offers = await extract_orental_volume_pills_only(page, base_product_url)
+                    seen_or_v = {o["volume"] for o in collected_offers}
+                    for po in pill_offers:
+                        if po["volume"] not in seen_or_v and po["volume"].lower().strip() in allowed_ml_set:
                             seen_or_v.add(po["volume"])
                             collected_offers.append(po)
             else:
@@ -3909,7 +3914,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v67.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v67.1 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
