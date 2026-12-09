@@ -3,7 +3,7 @@ name: Sillage Fragrantica Notes & Reviews Sync
 on:
   schedule:
     # Запускается автоматически каждый день в 03:30 UTC (06:30 утра по Москве, чтобы не делить очередь с update_prices) на 25 шардах
-    - cron: '30 3 * * *'
+    - cron: '17 1 * * *'
   workflow_dispatch:
     inputs:
       search_query:
