@@ -1147,14 +1147,43 @@ def _extract_rg_item_price_and_vol(item: dict, fallback_url: str) -> tuple[str |
     if is_out and not pickup_ok:
         return None, None, "", code
 
-    vol_raw = str(item.get("volume") or item.get("size") or "")
-    for q in (item.get("variantOptionQualifiers") or []):
-        if isinstance(q, dict) and any(k in str(q.get("qualifier") or q.get("name") or "").lower() for k in ("vol", "объем", "объём", "size")):
-            vol_raw = f"{vol_raw} {q.get('value') or ''}"
+    vol_parts = [
+        str(item.get("volume") or ""),
+        str(item.get("volumeMl") or ""),
+        str(item.get("volumeValue") or ""),
+        str(item.get("size") or ""),
+    ]
+    for q_key in ("variantQualifiers", "variantOptionQualifiers", "qualifiers"):
+        for q in (item.get(q_key) or []):
+            if isinstance(q, dict):
+                q_label = str(q.get("qualifier") or q.get("name") or q.get("code") or "").lower()
+                q_val = str(q.get("value") or q.get("name") or "")
+                if any(k in q_label for k in ("vol", "объем", "объём", "size")) or re.search(r"\b\d{2,3}\s*(?:мл|ml)\b", q_val, re.I):
+                    vol_parts.append(q_val)
+    # Также проверяем classifications (характеристики товара в SAP Hybris Рив Гош)
+    for cl in (item.get("classifications") or []):
+        if not isinstance(cl, dict):
+            continue
+        for feat in (cl.get("features") or []):
+            if not isinstance(feat, dict):
+                continue
+            fname = str(feat.get("name") or feat.get("code") or "").lower()
+            if any(k in fname for k in ("vol", "объем", "объём", "размер")):
+                for fv in (feat.get("featureValues") or []):
+                    if isinstance(fv, dict) and fv.get("value"):
+                        vol_parts.append(str(fv["value"]))
+
+    vol_raw = " ".join(p for p in vol_parts if p).strip()
     rel_url = str(item.get("url") or "")
     full_url = f"https://rivegauche.ru{rel_url}" if rel_url.startswith("/") else (rel_url or fallback_url)
 
-    vf = extract_volume_from_offer(vol_raw, str(item.get("name") or ""), {"volume": vol_raw}, "", full_url)
+    vf = extract_volume_from_offer(
+        vol_raw,
+        f"{item.get('name') or ''} {item.get('subtitle') or ''} {item.get('summary') or ''}",
+        {"volume": vol_raw},
+        "",
+        full_url,
+    )
     if not vf or vf < 10.0:
         return None, None, full_url, code
     vol_str = format_vol(vf)
@@ -1233,7 +1262,13 @@ def parse_rivegauche_api_json(
 
     missing_codes: list[str] = []
     resolved_codes: set[str] = set()
+    extra_qualifiers_by_code: dict[str, list] = {}
     for item in candidates:
+        c_tmp = str(item.get("code") or "").strip()
+        if c_tmp:
+            qs = (item.get("variantQualifiers") or []) + (item.get("variantOptionQualifiers") or [])
+            if qs:
+                extra_qualifiers_by_code[c_tmp] = qs
         vol_str, min_p, full_url, code = _extract_rg_item_price_and_vol(item, fallback_url)
         if vol_str and min_p:
             if code:
@@ -1253,6 +1288,8 @@ def parse_rivegauche_api_json(
                 continue
             try:
                 v_data = json.loads(v_raw)
+                if mcode in extra_qualifiers_by_code and not v_data.get("variantQualifiers"):
+                    v_data["variantQualifiers"] = extra_qualifiers_by_code[mcode]
                 v_vol, v_price, v_url, _ = _extract_rg_item_price_and_vol(v_data, fallback_url)
                 if v_vol and v_price:
                     resolved_codes.add(mcode)
@@ -1623,7 +1660,7 @@ def main():
     args = parser.parse_args()
 
     search_q = " ".join(args.query).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v1.7{' (тест: ' + search_q + ')' if search_q else ''}...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v1.8{' (тест: ' + search_q + ')' if search_q else ''}...")
 
     perfumes = fetch_all_perfumes_from_db(search_query=search_q)
     if not perfumes:
