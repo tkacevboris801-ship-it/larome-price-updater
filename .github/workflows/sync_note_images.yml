@@ -4,7 +4,7 @@ on:
   schedule:
     # Запускается 2 раза в неделю — во вторник и пятницу в 04:30 UTC (07:30 по Москве),
     # сразу после import_new_perfumes (03:00) и fragrantica_sync (04:17), до sync_feeds (08:00)!
-    - cron: '30 4 * * 2,5'
+    - cron: '15 3 * * 2,5'
   workflow_dispatch:
     inputs:
       force_refresh:
