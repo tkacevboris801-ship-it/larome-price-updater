@@ -1004,10 +1004,13 @@ class _RandewooRowParser(HTMLParser):
         self.rows: list[tuple[str, str, bool]] = []  # (clean_text, meta_price, is_disabled)
         self._stack: list[dict] = []
 
+    _VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
         t = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs}
         cls = attr_map.get("class", "").lower()
+        is_void = t in self._VOID_TAGS
 
         is_row = (
             t in ("tr", "li")
@@ -1033,9 +1036,10 @@ class _RandewooRowParser(HTMLParser):
             })
         elif self._stack:
             for frame in self._stack:
-                frame["depth"] += 1
-                if frame["old_depth"] > 0 or is_old:
-                    frame["old_depth"] += 1
+                if not is_void:
+                    frame["depth"] += 1
+                    if frame["old_depth"] > 0 or is_old:
+                        frame["old_depth"] += 1
                 if t == "meta" and attr_map.get("itemprop", "").lower() == "price" and attr_map.get("content"):
                     if not frame["meta_price"]:
                         frame["meta_price"] = attr_map["content"]
@@ -1362,10 +1366,81 @@ def _enrich_randewoo_with_browser(
                     )
                 except Exception:
                     page.wait_for_timeout(3500)
-                html = page.content()
-                parsed = parse_randewoo_live_html(html, s_url)
+                dom_rows = page.evaluate(
+                    r"""() => {
+                        const sel = [
+                            '.b-productVariants__item', '.product-variants__item', 'tr.b-productVariants__row',
+                            'li[data-variant-id]', '.s-product__variants-item', '[class*="productVariants"] li',
+                            '[class*="variants"] tr', '[class*="variants"] li'
+                        ].join(', ');
+                        let nodes = Array.from(document.querySelectorAll(sel));
+                        if (!nodes.length) {
+                            nodes = Array.from(document.querySelectorAll('li, tr')).filter(el => {
+                                const t = (el.innerText || '').trim();
+                                return t.length > 8 && t.length < 450 && /\d+\s*мл/i.test(t) && /(?:руб|₽)/i.test(t);
+                            });
+                        }
+                        const out = [];
+                        for (const el of nodes) {
+                            const clone = el.cloneNode(true);
+                            clone.querySelectorAll('del, s, strike, .b-productVariants__price-old, .price-old, .old-price, [class*="oldPrice"], [class*="old-price"], [class*="price-old"]').forEach(n => n.remove());
+                            const txt = (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim();
+                            const metaEl = el.querySelector('meta[itemprop="price"][content]');
+                            const metaPrice = (metaEl && metaEl.getAttribute('content')) || el.getAttribute('data-price') || '';
+                            const btn = el.querySelector('button, a.js-buy-button, [class*="buy"]');
+                            const isDisabled = !!(btn && (btn.disabled || btn.hasAttribute('disabled') || (btn.className || '').toLowerCase().includes('disabled')));
+                            if (txt) out.push({text: txt, meta_price: metaPrice, disabled: isDisabled});
+                        }
+                        return out;
+                    }"""
+                )
+                parsed: dict[str, dict] = {}
+                for dr in (dom_rows or []):
+                    if dr.get("disabled"):
+                        continue
+                    rtxt = (dr.get("text") or "").strip()
+                    if not rtxt or len(rtxt) > 700:
+                        continue
+                    low = strip_accents(rtxt).lower()
+                    if any(bad in low for bad in (
+                        "нет в наличии", "распродано", "уведомить", "сообщить о", "ожидается", "под заказ",
+                        "тестер", "tester", "уценка", "уценен", "поврежден", "витрин",
+                        "пробник", "отливант", "распив", "миниатюра", "семпл", "сэмпл",
+                        "дезодорант", "лосьон", "гель", "крем", "мыло", "рефил", "сменный",
+                        "набор", "аромабокс", "aroma box", "спрей для", "для тела", "для волос",
+                        "мист", "дымка", "вуаль", "после бритья"
+                    )):
+                        continue
+                    rclean = re.sub(r"[-+]?\s*\d{1,2}\s*%", " ", rtxt)
+                    vol_m = re.search(r"\b(\d{1,3}(?:[.,]\d)?)\s*(?:мл|ml)\b", rclean, re.I)
+                    if not vol_m:
+                        continue
+                    vf = float(vol_m.group(1).replace(",", "."))
+                    if vf < 15.0 or vf not in VALID_VOLUMES:
+                        continue
+                    vol_str = format_vol(vf)
+                    if not vol_str:
+                        continue
+                    rjoined = re.sub(r"\b(\d{1,3})[\s\xa0\u202f]+(\d{3})\b", r"\1\2", rclean)
+                    p_matches = re.findall(r"\b(\d{4,6})\s*(?:₽|руб\.?|р\.?|p\.?)", rjoined, re.I)
+                    if not p_matches and dr.get("meta_price"):
+                        m_mp = re.search(r"\b(\d{4,6})\b", str(dr.get("meta_price")))
+                        if m_mp:
+                            p_matches = [m_mp.group(1)]
+                    valid_p = [int(x) for x in p_matches if 1500 <= int(x) <= 180000]
+                    if not valid_p:
+                        continue
+                    min_p = min(valid_p)
+                    if vf >= 30.0 and (min_p < 2200 or (min_p / vf) < 22.0):
+                        continue
+                    if vol_str not in parsed or min_p < parsed[vol_str]["price"]:
+                        parsed[vol_str] = {"volume": vol_str, "price": min_p, "store_url": s_url}
+
+                if not parsed:
+                    html = page.content()
+                    parsed = parse_randewoo_live_html(html, s_url)
                 if is_test_mode and len(diag_logs) < 3:
-                    diag_logs.append(f"Browser html={len(html)}, vols={sorted(parsed.keys())}")
+                    diag_logs.append(f"DOM rows={len(dom_rows or [])}, vols={sorted(parsed.keys())}")
                 if parsed:
                     offers_by_perfume[pid] = parsed
                     updated_cnt += 1
@@ -1431,7 +1506,12 @@ def enrich_store_offers_live(
                 if is_test_mode:
                     try:
                         jobj = json.loads(raw)
-                        extra = f", base={jobj.get('baseProduct')}, keys={[k for k in jobj.keys() if 'var' in k.lower() or 'opt' in k.lower() or 'vol' in k.lower()][:6]}"
+                        vopts = jobj.get("variantOptions") or []
+                        v_dbg = [
+                            f"{vo.get('code') or vo.get('id')}:{str(vo.get('url') or '')[-12:]}:st={(vo.get('stock') or {}).get('stockLevelStatus')}:pk={vo.get('availableForPickup')}:p={(vo.get('price') or vo.get('priceData') or {}).get('value')}"
+                            for vo in vopts[:6] if isinstance(vo, dict)
+                        ]
+                        extra = f", vopts({len(vopts)})={v_dbg}"
                     except Exception:
                         pass
                 return pid, parsed, f"API HTTP={st}, vols={sorted(parsed.keys())}{extra}"
@@ -1543,7 +1623,7 @@ def main():
     args = parser.parse_args()
 
     search_q = " ".join(args.query).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v1.6{' (тест: ' + search_q + ')' if search_q else ''}...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v1.7{' (тест: ' + search_q + ')' if search_q else ''}...")
 
     perfumes = fetch_all_perfumes_from_db(search_query=search_q)
     if not perfumes:
