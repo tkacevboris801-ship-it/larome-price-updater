@@ -38,6 +38,7 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          RU_PROXY: ${{ secrets.RU_PROXY }}
         run: |
           if [ -n "${{ github.event.inputs.search_query }}" ]; then
             echo "🎯 Быстрый тест фидов по запросу: ${{ github.event.inputs.search_query }}"
