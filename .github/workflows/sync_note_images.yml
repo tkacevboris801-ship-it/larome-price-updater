@@ -1,0 +1,48 @@
+name: Sillage Note Images Sync (Fragrantica)
+
+on:
+  schedule:
+    # Запускается 2 раза в неделю — во вторник и пятницу в 04:30 UTC (07:30 по Москве),
+    # сразу после import_new_perfumes (03:00) и fragrantica_sync (04:17), до sync_feeds (08:00)!
+    - cron: '30 4 * * 2,5'
+  workflow_dispatch:
+    inputs:
+      force_refresh:
+        description: 'Принудительно обновить все картинки нот (true/false)'
+        required: false
+        default: 'false'
+
+concurrency:
+  group: sillage-note-images-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-note-images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies and Chromium
+        run: |
+          pip install --upgrade pip
+          pip install playwright beautifulsoup4 supabase
+          playwright install --with-deps chromium
+
+      - name: Sync exact note images to Supabase
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          if [ "${{ github.event.inputs.force_refresh }}" = "true" ]; then
+            xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python sync_note_images.py --force
+          else
+            xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python sync_note_images.py
+          fi
