@@ -2850,27 +2850,15 @@ async def parse_aromabutik_or_orental(
                     if st_code in (404, 410):
                         saw_valid_store_page = True
                         continue
-                    if st_code in (403, 407, 429, 500, 502, 503, 520, 521, 522, 523):
+                    if st_code in (403, 407, 429, 500, 502, 520, 521, 522, 523):
                         print(f"    🛡️ [{store_name}] HTTP {st_code} на {product_url}")
                         saw_antibot_challenge = True
-                        if store_key == "aromabutik":
-                            gw_offers, gw_pyr = await fetch_aromabutik_via_mirror_gateways(page, product_url, store_name, brand, title)
-                            if gw_offers:
-                                print(f"    🔓 [{store_name}] HTTP {st_code} обойдён через поисковый индекс для {product_url}: найдено {len(gw_offers)} объёмов!")
-                                return STATUS_FOUND, gw_offers, gw_pyr, []
-                            break
                         continue
                     await page.wait_for_timeout(900)
             except Exception as nav_err:
                 err_short = str(nav_err).splitlines()[0][:180]
                 print(f"    ⚠️ [{store_name}] Ошибка перехода на {product_url}: {err_short}")
                 saw_antibot_challenge = True
-                if store_key == "aromabutik":
-                    gw_offers, gw_pyr = await fetch_aromabutik_via_mirror_gateways(page, product_url, store_name, brand, title)
-                    if gw_offers:
-                        print(f"    🔓 [{store_name}] Ошибка перехода обойдена через поисковый индекс для {product_url}: найдено {len(gw_offers)} объёмов!")
-                        return STATUS_FOUND, gw_offers, gw_pyr, []
-                    break
                 continue
 
             if store_key in ("aromabutik", "allureparfum"):
@@ -2897,15 +2885,9 @@ async def parse_aromabutik_or_orental(
                 print(f"    🛡️ [{store_name}] Пустой ответ на {product_url} (HTTP status={st_code}, bodyLen={page_validation.get('bodyLen', 0)})")
                 saw_antibot_challenge = True
                 continue
-            if any(w in low_comb for w in ("проверка вашего", "ddos-guard", "checking your browser", "403 error forbidden", "доступ к сайту", "access denied", "forbidden")):
-                print(f"    🛡️ [{store_name}] Антибот/403 на {product_url} (preview='{body_snip[:90]}')")
+            if any(w in low_comb for w in ("проверка вашего", "ddos-guard", "checking your browser", "403 error forbidden", "доступ к сайту", "access denied", "forbidden", "503 service", "502 bad gateway")):
+                print(f"    🛡️ [{store_name}] Антибот/HTTP {st_code} на {product_url} (preview='{body_snip[:90]}')")
                 saw_antibot_challenge = True
-                if store_key == "aromabutik":
-                    gw_offers, gw_pyr = await fetch_aromabutik_via_mirror_gateways(page, product_url, store_name, brand, title)
-                    if gw_offers:
-                        print(f"    🔓 [{store_name}] 403 обойдён через поисковый индекс для {product_url}: найдено {len(gw_offers)} объёмов!")
-                        return STATUS_FOUND, gw_offers, gw_pyr, []
-                    break
                 continue
             saw_valid_store_page = True
             if not _is_new_store_page_match(brand, title, h1_text, doc_title, page.url, target_conc=target_conc):
@@ -3891,6 +3873,9 @@ def parse_playwright_proxy(raw_proxy: str | None) -> dict | None:
     if not host_port:
         return None
 
+    if scheme == "socks5" and username and password:
+        # Chromium не поддерживает авторизацию по логину/паролю для SOCKS5; у Proxy6/HTTPs-прокси этот же порт работает по http://
+        scheme = "http"
     cfg = {
         "server": f"{scheme}://{host_port}",
         "bypass": "randewoo.ru,*.randewoo.ru,orental.ru,*.orental.ru,r.jina.ai,api.codetabs.com,api.allorigins.win,corsproxy.io,*.google.com,search.yahoo.com,*.duckduckgo.com,*.bing.com,*.supabase.co",
@@ -3901,56 +3886,67 @@ def parse_playwright_proxy(raw_proxy: str | None) -> dict | None:
     return cfg
 
 
-def verify_proxy_health(proxy_cfg: dict, timeout_sec: float = 7.0) -> tuple[bool, str]:
+def verify_proxy_health(proxy_cfg: dict, timeout_sec: float = 8.0) -> tuple[bool, str]:
     """
-    Быстрая проверка живости прокси РФ при старте (за 1-7 сек):
-    если прокси истёк (407 Proxy Authentication Required), возвращает 403/502/503 или не отвечает,
-    возвращает (False, reason), чтобы скрипт не сломал Арома-Бутик и AllureParfum, а переключился на прямое соединение!
+    Быстрая проверка живости HTTP(S)-прокси РФ через честный HTTPS CONNECT с заголовком Proxy-Authorization
+    (стандартный urllib.request.ProxyHandler в Python теряет логин/пароль при HTTPS CONNECT и ложно выдаёт 407!).
     """
+    import base64
+    import http.client
     import ssl
-    import urllib.request
-    import urllib.error
 
     server = proxy_cfg.get("server", "")
     if not server:
         return False, "пустой адрес прокси"
     if server.startswith("socks5://"):
-        # urllib не поддерживает SOCKS5 напрямую — доверяем Playwright
         return True, "socks5"
 
-    scheme_part, host_part = server.split("://", 1) if "://" in server else ("http", server)
+    host_part = server.split("://", 1)[1] if "://" in server else server
+    if ":" not in host_part:
+        return False, "нет порта прокси"
+    p_host, p_port_s = host_part.rsplit(":", 1)
+    try:
+        p_port = int(p_port_s)
+    except ValueError:
+        return False, f"некорректный порт {p_port_s}"
+
     user = proxy_cfg.get("username")
     pwd = proxy_cfg.get("password")
-    proxy_url = f"{scheme_part}://{user}:{pwd}@{host_part}" if (user and pwd) else f"{scheme_part}://{host_part}"
+    tunnel_headers = {}
+    if user and pwd:
+        token = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
+        tunnel_headers["Proxy-Authorization"] = f"Basic {token}"
 
     ssl_ctx = ssl.create_default_context()
     ssl_ctx.check_hostname = False
     ssl_ctx.verify_mode = ssl.CERT_NONE
 
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}),
-        urllib.request.HTTPSHandler(context=ssl_ctx),
-    )
-    req = urllib.request.Request(
-        "https://allureparfum.ru/",
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "ru-RU,ru;q=0.9",
-        },
-    )
+    conn = None
     try:
-        with opener.open(req, timeout=timeout_sec) as resp:
-            code = getattr(resp, "status", 200)
-            if code in (407, 502, 503, 504):
-                return False, f"HTTP {code}"
-            return True, f"HTTP {code}"
-    except urllib.error.HTTPError as he:
-        if he.code in (407, 403, 502, 503, 504):
-            return False, f"HTTP {he.code} {he.reason}"
-        return True, f"HTTP {he.code}"
+        conn = http.client.HTTPSConnection(p_host, p_port, timeout=timeout_sec, context=ssl_ctx)
+        conn.set_tunnel("www.aroma-butik.ru", 443, headers=tunnel_headers)
+        conn.request(
+            "HEAD",
+            "/",
+            headers={
+                "Host": "www.aroma-butik.ru",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "Accept-Language": "ru-RU,ru;q=0.9",
+            },
+        )
+        resp = conn.getresponse()
+        code = resp.status
+        if code in (407, 502, 504):
+            return False, f"HTTP {code} {resp.reason}"
+        return True, f"HTTP {code}"
     except Exception as e:
-        return False, str(e)[:120]
+        return False, str(e)[:140]
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def fetch_all_perfumes_from_db(start_offset: int = 0, max_batch: int = 0) -> list[dict]:
@@ -3997,15 +3993,19 @@ async def main():
         raw_proxy_str = raw_proxy_str.split("=", 1)[1].strip()
     proxy_cfg = parse_playwright_proxy(raw_proxy_str)
     if proxy_cfg:
+        has_auth = bool(proxy_cfg.get("username") and proxy_cfg.get("password"))
         ok_proxy, proxy_err = verify_proxy_health(proxy_cfg)
         if not ok_proxy:
-            print(f"⚠️ Прокси РФ ({proxy_cfg['server']}) не прошёл проверку ({proxy_err}) — отключаем прокси и работаем напрямую + через зеркала!")
+            auth_hint = "с логином/паролем" if has_auth else "БЕЗ логина/пароля — проверьте формат RU_PROXY!"
+            print(f"⚠️ Прокси РФ ({proxy_cfg['server']}, {auth_hint}) не прошёл проверку ({proxy_err}) — отключаем прокси и работаем напрямую!")
             proxy_cfg = None
+        else:
+            print(f"✅ Прокси РФ ({proxy_cfg['server']}, авторизация={'да' if has_auth else 'нет'}) проверен успешно ({proxy_err})")
     proxy_label = f" | 🌐 Прокси РФ: подключен ({proxy_cfg['server']})" if proxy_cfg else " | 🌐 Прокси: без прокси (прямое соединение)"
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v69.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v70.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
