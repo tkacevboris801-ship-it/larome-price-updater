@@ -1931,7 +1931,7 @@ async def get_or_load_store_brand_cards(page, store_key: str, base_domain: str, 
             return STORE_BRAND_CATALOG_CACHE[cache_key]
 
         slugs = get_store_brand_slugs(brand)
-        if store_key == "aromabutik" and not ACTIVE_RU_RELAY_URL:
+        if store_key == "aromabutik":
             brand_prefixes = ["/brands/"]
         elif store_key == "allureparfum":
             brand_prefixes = ["/brend/"]
@@ -2847,9 +2847,8 @@ async def parse_aromabutik_or_orental(
         saw_antibot_challenge = False
         saw_valid_store_page = False
 
-        # Быстрый чистый HTTP(S)-парсинг для Арома-Бутик через российский прокси:
-        # сайт отдаёт HTTP 200 на обычный HTTPS-запрос через прокси РФ, но режет headless-Chromium ошибкой HTTP 401!
-        if store_key == "aromabutik":
+        # Быстрый чистый HTTP(S)-парсинг для Арома-Бутик (только если НЕ включен Yandex RU Relay):
+        if store_key == "aromabutik" and not ACTIVE_RU_RELAY_URL:
             for product_url, _ in candidate_urls[:6]:
                 h_code, final_u, h_html = await asyncio.to_thread(
                     _fetch_html_via_http_proxy, product_url, ACTIVE_PROXY_CFG, 12.0
@@ -4040,7 +4039,7 @@ async def attach_yandex_ru_relay_routes(context, relay_url: str, token: str):
         if res_type in ("image", "media", "font", "stylesheet") or u_path.endswith(SKIP_EXTS):
             await route.abort()
             return
-        if res_type == "script" and "__qrator" not in u_path and "qauth" not in u_path:
+        if res_type == "script" and not any(k in u_path for k in ("__qrator", "qauth", "ddos", "guard", "challenge")):
             await route.abort()
             return
 
@@ -4080,6 +4079,7 @@ async def attach_yandex_ru_relay_routes(context, relay_url: str, token: str):
             await route.abort()
 
     await context.route("**/*aroma-butik.ru/**", _handle_route)
+    await context.route("**/*allureparfum.ru/**", _handle_route)
 
 
 def _fetch_html_via_http_proxy(url: str, proxy_cfg: dict | None = None, timeout_sec: float = 12.0) -> tuple[int, str, str]:
@@ -4234,7 +4234,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v73.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v74.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
