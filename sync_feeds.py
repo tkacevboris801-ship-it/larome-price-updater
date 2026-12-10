@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import gzip
 import io
 import os
@@ -707,10 +708,14 @@ def iter_xml_feed_offers(xml_path: str, store_name: str, debug_query: str = ""):
                 reject_stats["low_price_per_ml"] += 1
                 continue
 
+            is_rw_seed_only = False
             if store_name == "Randewoo" and vol_float < 15.0:
-                reject_stats["randewoo_decant"] += 1
-                continue
-            vol_str = format_vol(vol_float)
+                if "randewoo.ru/product/" in clean_url:
+                    is_rw_seed_only = True
+                else:
+                    reject_stats["randewoo_decant"] += 1
+                    continue
+            vol_str = format_vol(vol_float) if not is_rw_seed_only else "__seed__"
             if not vol_str:
                 reject_stats["invalid_vol"] += 1
                 continue
@@ -726,6 +731,7 @@ def iter_xml_feed_offers(xml_path: str, store_name: str, debug_query: str = ""):
                 "volume": vol_str,
                 "price": price_clean,
                 "store_url": clean_url,
+                "_seed_only": is_rw_seed_only,
             }
     except Exception as e:
         print(f"   ⚠️ [{store_name}] Ошибка разбора XML (обработано {total_offers} офферов): {e}")
@@ -1366,138 +1372,179 @@ def _enrich_randewoo_with_browser(
     is_test_mode: bool = False,
 ) -> tuple[int, list[str]]:
     """
-    Загружает карточки randewoo.ru через headless-браузер (страница требует JS для рендера таблицы объёмов)
-    и извлекает все полноразмерные объёмы (>= 15 мл) и точные цены со скидкой.
+    Быстрое многовкладочное (4 параллельные вкладки) live-обогащение карточек randewoo.ru
+    через async_playwright с общими Qrator-куками и блокировкой трекеров/стилей/картинок.
     """
     try:
-        from playwright.sync_api import sync_playwright
+        from playwright.async_api import async_playwright
     except Exception:
         return 0, ["Playwright не установлен — обновляй Randewoo через sync_feeds.yml"]
 
-    updated_cnt = 0
-    diag_logs: list[str] = []
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
-        context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            locale="ru-RU",
-            viewport={"width": 1366, "height": 900},
-        )
-        page = context.new_page()
-        page.route(
-            "**/*",
-            lambda route: route.abort()
-            if route.request.resource_type in ("image", "media", "font")
-            else route.continue_(),
-        )
+    rw_limit = len(pids_to_enrich) if is_test_mode else int(os.environ.get("RANDEWOO_LIVE_LIMIT", "20000"))
+    max_sec = int(os.environ.get("LIVE_ENRICH_MAX_SECONDS", "1800"))
+    concurrency = 1 if is_test_mode else int(os.environ.get("RANDEWOO_TABS", "4"))
+    target_pids = pids_to_enrich[:rw_limit]
 
-        rw_limit = len(pids_to_enrich) if is_test_mode else int(os.environ.get("RANDEWOO_LIVE_LIMIT", "20000"))
-        max_sec = int(os.environ.get("LIVE_ENRICH_MAX_SECONDS", "1200"))
-        t_start = time.monotonic()
-        target_pids = pids_to_enrich[:rw_limit]
-        for idx, pid in enumerate(target_pids, 1):
-            if not is_test_mode and (time.monotonic() - t_start) >= max_sec:
-                print(f"   ⏱️ [Randewoo] Достигнут лимит времени live-обогащения ({max_sec}с) на {idx-1}/{len(target_pids)} — переходим к сохранению в БД.")
-                break
-            if not is_test_mode and idx % 50 == 0:
-                print(f"   ⏳ [Randewoo] Live-обогащение: {idx}/{len(target_pids)} (обновлено {updated_cnt}, {int(time.monotonic()-t_start)}с)...")
-            sample_off = next(iter(offers_by_perfume[pid].values()))
-            s_url = sample_off.get("store_url") or ""
-            if "randewoo.ru/product/" not in s_url:
+    BLOCKED_DOMAINS = (
+        "mc.yandex", "google-analytics", "googletagmanager", "doubleclick",
+        "vk.com", "top-fwz1", "criteo", "mindbox", "flocktory",
+        "carrotquest", "jivosite", "retailrocket", "facebook", "tiktok", "sentry",
+    )
+
+    DOM_EVAL_JS = r"""() => {
+        const sel = [
+            '.b-productVariants__item', '.product-variants__item', 'tr.b-productVariants__row',
+            'li[data-variant-id]', '.s-product__variants-item', '[class*="productVariants"] li',
+            '[class*="variants"] tr', '[class*="variants"] li'
+        ].join(', ');
+        let nodes = Array.from(document.querySelectorAll(sel));
+        if (!nodes.length) {
+            nodes = Array.from(document.querySelectorAll('li, tr')).filter(el => {
+                const t = (el.innerText || '').trim();
+                return t.length > 8 && t.length < 450 && /\d+\s*мл/i.test(t) && /(?:руб|₽)/i.test(t);
+            });
+        }
+        const out = [];
+        for (const el of nodes) {
+            const clone = el.cloneNode(true);
+            clone.querySelectorAll('del, s, strike, .b-productVariants__price-old, .price-old, .old-price, [class*="oldPrice"], [class*="old-price"], [class*="price-old"]').forEach(n => n.remove());
+            const txt = (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim();
+            const metaEl = el.querySelector('meta[itemprop="price"][content]');
+            const metaPrice = (metaEl && metaEl.getAttribute('content')) || el.getAttribute('data-price') || '';
+            const btn = el.querySelector('button, a.js-buy-button, [class*="buy"]');
+            const isDisabled = !!(btn && (btn.disabled || btn.hasAttribute('disabled') || (btn.className || '').toLowerCase().includes('disabled')));
+            if (txt) out.push({text: txt, meta_price: metaPrice, disabled: isDisabled});
+        }
+        return out;
+    }"""
+
+    def _parse_dom_rows(dom_rows, s_url: str) -> dict[str, dict]:
+        parsed: dict[str, dict] = {}
+        for dr in (dom_rows or []):
+            if dr.get("disabled"):
                 continue
-            try:
-                page.goto(s_url, wait_until="domcontentloaded", timeout=18000)
-                try:
-                    page.wait_for_selector(
-                        ".b-productVariants__item, .product-variants__item, li[data-variant-id], .s-product__variants-item",
-                        timeout=8000,
-                    )
-                except Exception:
-                    page.wait_for_timeout(2000)
-                dom_rows = page.evaluate(
-                    r"""() => {
-                        const sel = [
-                            '.b-productVariants__item', '.product-variants__item', 'tr.b-productVariants__row',
-                            'li[data-variant-id]', '.s-product__variants-item', '[class*="productVariants"] li',
-                            '[class*="variants"] tr', '[class*="variants"] li'
-                        ].join(', ');
-                        let nodes = Array.from(document.querySelectorAll(sel));
-                        if (!nodes.length) {
-                            nodes = Array.from(document.querySelectorAll('li, tr')).filter(el => {
-                                const t = (el.innerText || '').trim();
-                                return t.length > 8 && t.length < 450 && /\d+\s*мл/i.test(t) && /(?:руб|₽)/i.test(t);
-                            });
-                        }
-                        const out = [];
-                        for (const el of nodes) {
-                            const clone = el.cloneNode(true);
-                            clone.querySelectorAll('del, s, strike, .b-productVariants__price-old, .price-old, .old-price, [class*="oldPrice"], [class*="old-price"], [class*="price-old"]').forEach(n => n.remove());
-                            const txt = (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim();
-                            const metaEl = el.querySelector('meta[itemprop="price"][content]');
-                            const metaPrice = (metaEl && metaEl.getAttribute('content')) || el.getAttribute('data-price') || '';
-                            const btn = el.querySelector('button, a.js-buy-button, [class*="buy"]');
-                            const isDisabled = !!(btn && (btn.disabled || btn.hasAttribute('disabled') || (btn.className || '').toLowerCase().includes('disabled')));
-                            if (txt) out.push({text: txt, meta_price: metaPrice, disabled: isDisabled});
-                        }
-                        return out;
-                    }"""
-                )
-                parsed: dict[str, dict] = {}
-                for dr in (dom_rows or []):
-                    if dr.get("disabled"):
-                        continue
-                    rtxt = (dr.get("text") or "").strip()
-                    if not rtxt or len(rtxt) > 700:
-                        continue
-                    low = strip_accents(rtxt).lower()
-                    if any(bad in low for bad in (
-                        "нет в наличии", "распродано", "уведомить", "сообщить о", "ожидается", "под заказ",
-                        "тестер", "tester", "уценка", "уценен", "поврежден", "витрин",
-                        "пробник", "отливант", "распив", "миниатюра", "семпл", "сэмпл",
-                        "дезодорант", "лосьон", "гель", "крем", "мыло", "рефил", "сменный",
-                        "набор", "аромабокс", "aroma box", "спрей для", "для тела", "для волос",
-                        "мист", "дымка", "вуаль", "после бритья"
-                    )):
-                        continue
-                    rclean = re.sub(r"[-+]?\s*\d{1,2}\s*%", " ", rtxt)
-                    vol_m = re.search(r"\b(\d{1,3}(?:[.,]\d)?)\s*(?:мл|ml)\b", rclean, re.I)
-                    if not vol_m:
-                        continue
-                    vf = float(vol_m.group(1).replace(",", "."))
-                    if vf < 15.0 or vf not in VALID_VOLUMES:
-                        continue
-                    vol_str = format_vol(vf)
-                    if not vol_str:
-                        continue
-                    rjoined = re.sub(r"\b(\d{1,3})[\s\xa0\u202f]+(\d{3})\b", r"\1\2", rclean)
-                    p_matches = re.findall(r"\b(\d{4,6})\s*(?:₽|руб\.?|р\.?|p\.?)", rjoined, re.I)
-                    if not p_matches and dr.get("meta_price"):
-                        m_mp = re.search(r"\b(\d{4,6})\b", str(dr.get("meta_price")))
-                        if m_mp:
-                            p_matches = [m_mp.group(1)]
-                    valid_p = [int(x) for x in p_matches if 1500 <= int(x) <= 180000]
-                    if not valid_p:
-                        continue
-                    min_p = min(valid_p)
-                    if vf >= 30.0 and (min_p < 2200 or (min_p / vf) < 22.0):
-                        continue
-                    if vol_str not in parsed or min_p < parsed[vol_str]["price"]:
-                        parsed[vol_str] = {"volume": vol_str, "price": min_p, "store_url": s_url}
+            rtxt = (dr.get("text") or "").strip()
+            if not rtxt or len(rtxt) > 700:
+                continue
+            low = strip_accents(rtxt).lower()
+            if any(bad in low for bad in (
+                "нет в наличии", "распродано", "уведомить", "сообщить о", "ожидается", "под заказ",
+                "тестер", "tester", "уценка", "уценен", "поврежден", "витрин",
+                "пробник", "отливант", "распив", "миниатюра", "семпл", "сэмпл",
+                "дезодорант", "лосьон", "гель", "крем", "мыло", "рефил", "сменный",
+                "набор", "аромабокс", "aroma box", "спрей для", "для тела", "для волос",
+                "мист", "дымка", "вуаль", "после бритья"
+            )):
+                continue
+            rclean = re.sub(r"[-+]?\s*\d{1,2}\s*%", " ", rtxt)
+            vol_m = re.search(r"\b(\d{1,3}(?:[.,]\d)?)\s*(?:мл|ml)\b", rclean, re.I)
+            if not vol_m:
+                continue
+            vf = float(vol_m.group(1).replace(",", "."))
+            if vf < 15.0 or vf not in VALID_VOLUMES:
+                continue
+            vol_str = format_vol(vf)
+            if not vol_str:
+                continue
+            rjoined = re.sub(r"\b(\d{1,3})[\s\xa0\u202f]+(\d{3})\b", r"\1\2", rclean)
+            p_matches = re.findall(r"\b(\d{4,6})\s*(?:₽|руб\.?|р\.?|p\.?)", rjoined, re.I)
+            if not p_matches and dr.get("meta_price"):
+                m_mp = re.search(r"\b(\d{4,6})\b", str(dr.get("meta_price")))
+                if m_mp:
+                    p_matches = [m_mp.group(1)]
+            valid_p = [int(x) for x in p_matches if 1500 <= int(x) <= 180000]
+            if not valid_p:
+                continue
+            min_p = min(valid_p)
+            if vf >= 30.0 and (min_p < 2200 or (min_p / vf) < 22.0):
+                continue
+            if vol_str not in parsed or min_p < parsed[vol_str]["price"]:
+                parsed[vol_str] = {"volume": vol_str, "price": min_p, "store_url": s_url}
+        return parsed
 
-                if not parsed:
-                    html = page.content()
-                    parsed = parse_randewoo_live_html(html, s_url)
-                if is_test_mode and len(diag_logs) < 3:
-                    diag_logs.append(f"DOM rows={len(dom_rows or [])}, vols={sorted(parsed.keys())}")
-                if parsed:
-                    offers_by_perfume[pid] = parsed
-                    updated_cnt += 1
-            except Exception as e:
-                if is_test_mode and len(diag_logs) < 3:
-                    diag_logs.append(f"Browser ERR: {str(e)[:90]}")
+    async def _run_async() -> tuple[int, list[str]]:
+        updated_cnt = 0
+        done_cnt = 0
+        diag_logs: list[str] = []
+        t_start = time.monotonic()
 
-        browser.close()
-    return updated_cnt, diag_logs
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
+            context = await browser.new_context(
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                locale="ru-RU",
+                viewport={"width": 1366, "height": 900},
+            )
+
+            async def _route_handler(route):
+                req = route.request
+                if req.resource_type in ("image", "media", "font", "stylesheet"):
+                    await route.abort()
+                    return
+                u_low = req.url.lower()
+                if any(bd in u_low for bd in BLOCKED_DOMAINS):
+                    await route.abort()
+                    return
+                await route.continue_()
+
+            await context.route("**/*", _route_handler)
+
+            # Прогреваем 1 вкладку на первой карточке, чтобы Qrator-куки проставились на весь context
+            pages = [await context.new_page() for _ in range(max(1, min(concurrency, len(target_pids) or 1)))]
+            queue: asyncio.Queue = asyncio.Queue()
+            for pid in target_pids:
+                queue.put_nowait(pid)
+
+            stop_event = asyncio.Event()
+
+            async def _worker(page):
+                nonlocal updated_cnt, done_cnt
+                while not queue.empty() and not stop_event.is_set():
+                    if not is_test_mode and (time.monotonic() - t_start) >= max_sec:
+                        if not stop_event.is_set():
+                            stop_event.set()
+                            print(f"   ⏱️ [Randewoo] Достигнут лимит времени live-обогащения ({max_sec}с) на {done_cnt}/{len(target_pids)} — переходим к сохранению в БД.")
+                        break
+                    try:
+                        pid = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    sample_off = next(iter(offers_by_perfume[pid].values()))
+                    s_url = sample_off.get("store_url") or ""
+                    if "randewoo.ru/product/" in s_url:
+                        try:
+                            await page.goto(s_url, wait_until="domcontentloaded", timeout=16000)
+                            try:
+                                await page.wait_for_selector(
+                                    ".b-productVariants__item, .product-variants__item, li[data-variant-id], .s-product__variants-item",
+                                    timeout=6500,
+                                )
+                            except Exception:
+                                await page.wait_for_timeout(1500)
+                            dom_rows = await page.evaluate(DOM_EVAL_JS)
+                            parsed = _parse_dom_rows(dom_rows, s_url)
+                            if not parsed:
+                                html = await page.content()
+                                parsed = parse_randewoo_live_html(html, s_url)
+                            if is_test_mode and len(diag_logs) < 3:
+                                diag_logs.append(f"DOM rows={len(dom_rows or [])}, vols={sorted(parsed.keys())}")
+                            if parsed:
+                                offers_by_perfume[pid] = parsed
+                                updated_cnt += 1
+                        except Exception as e:
+                            if is_test_mode and len(diag_logs) < 3:
+                                diag_logs.append(f"Browser ERR: {str(e)[:90]}")
+                    done_cnt += 1
+                    if not is_test_mode and done_cnt % 50 == 0:
+                        print(f"   ⏳ [Randewoo] Live-обогащение: {done_cnt}/{len(target_pids)} (обновлено {updated_cnt}, {int(time.monotonic()-t_start)}с)...")
+                    queue.task_done()
+
+            await asyncio.gather(*[_worker(pg) for pg in pages])
+            await browser.close()
+
+        return updated_cnt, diag_logs
+
+    return asyncio.run(_run_async())
 
 
 def enrich_store_offers_live(
@@ -1567,10 +1614,16 @@ def enrich_store_offers_live(
 
         if store_name == "Л'Этуаль" and offer_id:
             api_url = f"https://www.letu.ru/s/api/product/v2/product-detail/{offer_id}?pushSite=storeMobileRU"
-            st, raw = _http_get_text(api_url, accept="application/json", timeout=6, use_proxy=False, referer="https://www.letu.ru/")
-            if st != 200 or not raw:
-                st, raw = _http_get_text(api_url, accept="application/json", timeout=8, use_proxy=True, referer="https://www.letu.ru/")
-            parsed = parse_letual_api_json(raw or "", s_url)
+            st, raw = 0, None
+            for attempt in range(3):
+                if attempt > 0:
+                    time.sleep(1.2 * attempt)
+                st, raw = _http_get_text(api_url, accept="application/json", timeout=8, use_proxy=(attempt == 2), referer="https://www.letu.ru/")
+                if st == 200 and raw:
+                    break
+            parsed = parse_letual_api_json(raw or "", s_url) if (st == 200 and raw) else {}
+            if not is_test_mode:
+                time.sleep(0.12)
             return pid, parsed, f"API HTTP={st}, vols={sorted(parsed.keys())}"
 
         return pid, {}, "skip"
@@ -1581,7 +1634,8 @@ def enrich_store_offers_live(
     max_sec = int(os.environ.get("LIVE_ENRICH_MAX_SECONDS", "1200"))
     t_start = time.monotonic()
     stop_flag = False
-    with ThreadPoolExecutor(max_workers=24) as pool:
+    pool_workers = 4 if store_name == "Л'Этуаль" else 16
+    with ThreadPoolExecutor(max_workers=pool_workers) as pool:
         futs = [pool.submit(_enrich_one, pid) for pid in pids_to_enrich]
         for fut in as_completed(futs):
             done_cnt += 1
@@ -1642,10 +1696,12 @@ def sync_store_offers_to_supabase(
             .in_("perfume_id", chunk_ids)
         )
 
-    # 2. Вставляем свежие цены в наличии пачками по 300 строк
+    # 2. Вставляем свежие цены в наличии пачками по 300 строк (исключаем служебные _seed_only заглушки)
     rows_to_insert: list[dict] = []
     for pid, vol_map in offers_by_perfume.items():
         for vol_str, off in vol_map.items():
+            if vol_str == "__seed__" or off.get("_seed_only"):
+                continue
             rows_to_insert.append({
                 "perfume_id": pid,
                 "store_name": store_name,
@@ -1701,7 +1757,7 @@ def main():
         total_shards = 1
     shard_txt = f" шард {shard_idx + 1}/{total_shards}" if total_shards > 1 else ""
     scope_txt = f" [{only_store}{shard_txt}]" if (only_store or shard_txt) else ""
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v2.1{scope_txt}{' (тест: ' + search_q + ')' if search_q else ''}...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v2.2{scope_txt}{' (тест: ' + search_q + ')' if search_q else ''}...")
 
     perfumes = fetch_all_perfumes_from_db(search_query=search_q)
     if not perfumes:
