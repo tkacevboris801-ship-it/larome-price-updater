@@ -1847,9 +1847,10 @@ def build_direct_store_product_urls(store_key: str, base_domain: str, brand: str
         for section in ("men-woman", "woman", "man"):
             urls.append(f"{base_domain}/{section}/{b_slug}/{t_slug}/")
     elif store_key == "allureparfum":
-        for section in ("zhenskaya-parfyumeriya", "muzhskaya-parfyumeriya"):
-            urls.append(f"{base_domain}/katalog/{section}/{b_slug}/{t_slug}.html")
-            urls.append(f"{base_domain}/katalog/{section}/{b_slug}/{b_slug}-{t_slug}.html")
+        urls.append(f"{base_domain}/katalog/zhenskaya-parfyumeriya/{b_slug}/{t_slug}.html")
+        urls.append(f"{base_domain}/katalog/muzhskaya-parfyumeriya/{b_slug}/{t_slug}.html")
+        urls.append(f"{base_domain}/katalog/zhenskaya-parfyumeriya/{b_slug}/{b_slug}-{t_slug}.html")
+        urls.append(f"{base_domain}/katalog/muzhskaya-parfyumeriya/{b_slug}/{b_slug}-{t_slug}.html")
     return urls
 
 
@@ -1866,23 +1867,26 @@ async def goto_and_pass_js_challenge(page, url: str, timeout_ms: int = 24000):
         pass
 
     resp = None
-    for nav_try in range(3):
+    for nav_try in range(2):
         try:
             resp = await page.goto(url, timeout=timeout_ms, wait_until="domcontentloaded")
             break
         except Exception as e:
-            if nav_try < 2:
-                err_low = str(e).lower()
-                wait_ms = 2400 if ("tunnel" in err_low or "proxy" in err_low or "connection" in err_low) else 1200
-                await page.wait_for_timeout(wait_ms)
+            err_low = str(e).lower()
+            is_proxy_blip = ("tunnel" in err_low or "proxy" in err_low or "connection" in err_low)
+            if nav_try == 0 and is_proxy_blip:
+                await page.wait_for_timeout(1800)
                 try:
-                    await page.goto("about:blank", timeout=4000)
+                    await page.goto("about:blank", timeout=3000)
                 except Exception:
                     pass
                 continue
             raise
 
-    for attempt in range(12):
+    if resp and resp.status in (401, 403, 404, 410):
+        return resp
+
+    for attempt in range(8):
         try:
             state = await page.evaluate(
                 """() => {
@@ -2871,13 +2875,17 @@ async def parse_aromabutik_or_orental(
                         return STATUS_FOUND, h_offers, extract_pyramid_from_html(h_html), []
                     print(f"    🔎 [{store_name}] HTTP 200 на {base_u} (H1='{h1_t[:45]}', htmlLen={len(h_html)}), флаконов не найдено.")
                 elif h_code in (401, 403, 407, 429, 500, 502, 503):
+                    print(f"    🛡️ [{store_name}] HTTP {h_code} на {product_url} (IP заблокирован сайтом)")
                     saw_antibot_challenge = True
+                    break
+            if saw_antibot_challenge:
+                return STATUS_BLOCKED, [], None, []
 
         for product_url, _ in candidate_urls[:6]:
             st_code = 0
             try:
                 if page.url.split("?")[0] != product_url.split("?")[0]:
-                    resp = await goto_and_pass_js_challenge(page, product_url, timeout_ms=22000)
+                    resp = await goto_and_pass_js_challenge(page, product_url, timeout_ms=14000)
                     st_code = resp.status if resp else 0
                     if st_code in (404, 410):
                         saw_valid_store_page = True
@@ -2920,6 +2928,8 @@ async def parse_aromabutik_or_orental(
             if any(w in low_comb for w in ("проверка вашего", "ddos-guard", "checking your browser", "403 error forbidden", "доступ к сайту", "access denied", "forbidden", "503 service", "502 bad gateway")):
                 print(f"    🛡️ [{store_name}] Антибот/HTTP {st_code} на {product_url} (preview='{body_snip[:90]}')")
                 saw_antibot_challenge = True
+                if st_code in (401, 403) or "403 error forbidden" in low_comb or "доступ к сайту" in low_comb:
+                    break
                 continue
             saw_valid_store_page = True
             if not _is_new_store_page_match(brand, title, h1_text, doc_title, page.url, target_conc=target_conc):
@@ -2995,10 +3005,10 @@ async def parse_aromabutik_or_orental(
                 body_preview = await page.evaluate(r"() => (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').slice(0, 220)")
                 print(f"    🔎 [{store_name}] Карточка {base_product_url} (H1='{h1_text[:40]}', preview='{body_preview[:120]}'), флаконов не найдено.")
 
-        # Если по прямым URL карточка не нашлась — проверяем каталог бренда (с подгрузкой)
+        # Если по прямым URL карточка не нашлась (и не было блокировки антибота) — проверяем каталог бренда
         b_low = strip_accents(brand).lower().strip()
         cache_key = f"{store_key}:{b_low}"
-        if cache_key not in STORE_BRAND_CATALOG_CACHE:
+        if not saw_antibot_challenge and cache_key not in STORE_BRAND_CATALOG_CACHE:
             extra_brand_cards = await get_or_load_store_brand_cards(page, store_key, store_cfg["base"], brand)
             for cand in extra_brand_cards:
                 cleaned_cand_text = re.sub(
@@ -4133,7 +4143,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v71.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v72.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
