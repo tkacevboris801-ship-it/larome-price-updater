@@ -1391,7 +1391,7 @@ def _enrich_randewoo_with_browser(
             else route.continue_(),
         )
 
-        rw_limit = len(pids_to_enrich) if is_test_mode else int(os.environ.get("RANDEWOO_LIVE_LIMIT", "400"))
+        rw_limit = len(pids_to_enrich) if is_test_mode else int(os.environ.get("RANDEWOO_LIVE_LIMIT", "20000"))
         max_sec = int(os.environ.get("LIVE_ENRICH_MAX_SECONDS", "1200"))
         t_start = time.monotonic()
         target_pids = pids_to_enrich[:rw_limit]
@@ -1512,7 +1512,7 @@ def enrich_store_offers_live(
     if store_name not in ("Randewoo", "Рив Гош", "Л'Этуаль") or not offers_by_perfume:
         return
 
-    max_limit = int(os.environ.get("LIVE_ENRICH_LIMIT", "1500"))
+    max_limit = int(os.environ.get("LIVE_ENRICH_LIMIT", "20000"))
     pids_to_enrich = list(offers_by_perfume.keys())
     if not is_test_mode and len(pids_to_enrich) > max_limit:
         pids_to_enrich.sort(key=lambda pid: len(offers_by_perfume[pid]))
@@ -1581,7 +1581,7 @@ def enrich_store_offers_live(
     max_sec = int(os.environ.get("LIVE_ENRICH_MAX_SECONDS", "1200"))
     t_start = time.monotonic()
     stop_flag = False
-    with ThreadPoolExecutor(max_workers=16) as pool:
+    with ThreadPoolExecutor(max_workers=24) as pool:
         futs = [pool.submit(_enrich_one, pid) for pid in pids_to_enrich]
         for fut in as_completed(futs):
             done_cnt += 1
@@ -1687,13 +1687,21 @@ def main():
         pass
     parser = argparse.ArgumentParser(description="Быстрая синхронизация цен из официальных XML/YML фидов (Золотое Яблоко, Рив Гош, Л'Этуаль, Randewoo)")
     parser.add_argument("--store", default="", help="Опционально: синхронизировать только один магазин (Золотое Яблоко / Рив Гош / Л'Этуаль / Randewoo)")
+    parser.add_argument("--shard", type=int, default=0, help="Индекс шарда (0..total-shards-1)")
+    parser.add_argument("--total-shards", type=int, default=1, help="Общее число шардов для параллельной обработки")
     parser.add_argument("query", nargs="*", help="Необязательный фильтр для быстрого теста 1 аромата")
     args = parser.parse_args()
 
     search_q = " ".join(args.query).strip()
     only_store = (args.store or "").strip()
-    scope_txt = f" [{only_store}]" if only_store else ""
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v2.0{scope_txt}{' (тест: ' + search_q + ')' if search_q else ''}...")
+    shard_idx = max(0, args.shard)
+    total_shards = max(1, args.total_shards)
+    if search_q:
+        shard_idx = 0
+        total_shards = 1
+    shard_txt = f" шард {shard_idx + 1}/{total_shards}" if total_shards > 1 else ""
+    scope_txt = f" [{only_store}{shard_txt}]" if (only_store or shard_txt) else ""
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v2.1{scope_txt}{' (тест: ' + search_q + ')' if search_q else ''}...")
 
     perfumes = fetch_all_perfumes_from_db(search_query=search_q)
     if not perfumes:
@@ -1746,10 +1754,18 @@ def main():
                 except Exception:
                     pass
 
-        # Защита от пустого/битого фида: обновляем БД только если фид реально скачался и содержал >= 50 парфюмерных товаров!
+        # Защита от пустого/битого фида: обновляем БД только если фид реально скачался и содержал >= 300 парфюмерных товаров!
         if total_valid_store_offers < 300:
             print(f"🛡️ [{store_name}] Фид не скачался или слишком мал ({total_valid_store_offers} товаров) — старые цены в БД сохранены!")
             continue
+
+        if total_shards > 1:
+            checked_for_store = [pid for idx, pid in enumerate(all_checked_ids) if idx % total_shards == shard_idx]
+            checked_set = set(checked_for_store)
+            offers_by_perfume = {pid: v for pid, v in offers_by_perfume.items() if pid in checked_set}
+            print(f"   🧩 [{store_name}] Шард {shard_idx + 1}/{total_shards}: {len(offers_by_perfume)} совпадений из {len(checked_for_store)} ароматов шарда.")
+        else:
+            checked_for_store = all_checked_ids
 
         enrich_store_offers_live(store_name, offers_by_perfume, is_test_mode=bool(search_q))
 
@@ -1762,7 +1778,7 @@ def main():
                 for nm in near_misses:
                     print(f"      • {nm}")
 
-        sync_store_offers_to_supabase(store_name, offers_by_perfume, all_checked_ids)
+        sync_store_offers_to_supabase(store_name, offers_by_perfume, checked_for_store)
 
     print("\n🎉 Синхронизация официальных фидов успешно завершена!")
 
