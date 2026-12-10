@@ -3,7 +3,7 @@ name: Sillage Official XML Feeds Sync (GoldApple, RiveGauche, Letual, Randewoo)
 on:
   schedule:
     # Автоматический ежедневный запуск в 03:25 UTC (06:25 МСК — перед update_prices в 07:35 МСК)
-    # 4 магазина запускаются ПАРАЛЛЕЛЬНО на отдельных серверах (общее время 5–22 минуты!)
+    # 3 быстрых магазина + 10 параллельных шардов Randewoo -> 100% каталога с живыми объёмами за 15–20 мин!
     - cron: '25 3 * * *'
   workflow_dispatch:
     inputs:
@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  sync-official-feeds:
+  sync-fast-feeds:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -27,7 +27,6 @@ jobs:
           - "Золотое Яблоко"
           - "Рив Гош"
           - "Л'Этуаль"
-          - "Randewoo"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -41,10 +40,6 @@ jobs:
         run: |
           pip install --upgrade pip
           pip install supabase requests
-          if [ "${{ matrix.store }}" = "Randewoo" ]; then
-            pip install playwright
-            playwright install chromium
-          fi
 
       - name: Run official XML/YML feeds sync (${{ matrix.store }})
         env:
@@ -52,7 +47,8 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           RU_PROXY: ${{ secrets.RU_PROXY }}
-          LIVE_ENRICH_MAX_SECONDS: "1200"
+          LIVE_ENRICH_LIMIT: "20000"
+          LIVE_ENRICH_MAX_SECONDS: "1800"
         run: |
           if [ -n "${{ github.event.inputs.search_query }}" ]; then
             echo "🎯 Быстрый тест фида [${{ matrix.store }}] по запросу: ${{ github.event.inputs.search_query }}"
@@ -60,4 +56,47 @@ jobs:
           else
             echo "🚀 Полная синхронизация [${{ matrix.store }}] из официального фида..."
             python3 -u sync_feeds.py --store "${{ matrix.store }}"
+          fi
+
+  sync-randewoo-sharded:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - name: Checkout repository
+        if: github.event.inputs.search_query == '' || matrix.shard == 0
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        if: github.event.inputs.search_query == '' || matrix.shard == 0
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        if: github.event.inputs.search_query == '' || matrix.shard == 0
+        run: |
+          pip install --upgrade pip
+          pip install supabase requests playwright
+          playwright install chromium
+
+      - name: Run Randewoo feed + live volumes (shard ${{ matrix.shard }}/10)
+        if: github.event.inputs.search_query == '' || matrix.shard == 0
+        env:
+          PYTHONUNBUFFERED: "1"
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          RU_PROXY: ${{ secrets.RU_PROXY }}
+          RANDEWOO_LIVE_LIMIT: "20000"
+          LIVE_ENRICH_MAX_SECONDS: "1800"
+        run: |
+          if [ -n "${{ github.event.inputs.search_query }}" ]; then
+            echo "🎯 Быстрый тест [Randewoo] по запросу: ${{ github.event.inputs.search_query }}"
+            python3 -u sync_feeds.py --store "Randewoo" "${{ github.event.inputs.search_query }}"
+          else
+            echo "🚀 Полная синхронизация [Randewoo] шард ${{ matrix.shard }}/10..."
+            python3 -u sync_feeds.py --store "Randewoo" --shard ${{ matrix.shard }} --total-shards 10
           fi
