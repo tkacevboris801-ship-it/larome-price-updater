@@ -1,3 +1,4 @@
+```python
 import argparse
 import asyncio
 import json
@@ -2325,6 +2326,19 @@ async def extract_live_dom_multi_row_offers(
                     if (hasChildSame) continue;
                     buyBtns.push(el);
                 }
+                // Резервный поиск иконочных кнопок корзины (например, на мобильной/адаптивной верстке Арома-Бутик)
+                if (buyBtns.length === 0) {
+                    const iconBtns = document.querySelectorAll(
+                        'button[class*="cart"], a[class*="cart"], button[class*="buy"], a[class*="buy"], ' +
+                        '[title*="корзин" i], [aria-label*="корзин" i], [onclick*="cart" i], [data-action*="cart" i]'
+                    );
+                    for (const el of iconBtns) {
+                        if (el.closest('header, nav, footer, [class*="similar"], [class*="related"], [class*="recommend"], [class*="watched"], [class*="bestseller"]')) {
+                            continue;
+                        }
+                        buyBtns.push(el);
+                    }
+                }
 
                 const seenRowNodes = new Set();
                 for (const btn of buyBtns) {
@@ -2827,18 +2841,37 @@ async def parse_aromabutik_or_orental(
             return STATUS_NOT_FOUND, [], None, []
 
         saw_antibot_challenge = False
+        saw_valid_store_page = False
         for product_url, _ in candidate_urls[:6]:
+            st_code = 0
             try:
                 if page.url.split("?")[0] != product_url.split("?")[0]:
                     resp = await goto_and_pass_js_challenge(page, product_url, timeout_ms=22000)
                     st_code = resp.status if resp else 0
                     if st_code in (404, 410):
+                        saw_valid_store_page = True
+                        continue
+                    if st_code in (403, 407, 429, 500, 502, 503, 520, 521, 522, 523):
+                        print(f"    🛡️ [{store_name}] HTTP {st_code} на {product_url}")
+                        saw_antibot_challenge = True
+                        if store_key == "aromabutik":
+                            gw_offers, gw_pyr = await fetch_aromabutik_via_mirror_gateways(page, product_url, store_name, brand, title)
+                            if gw_offers:
+                                print(f"    🔓 [{store_name}] HTTP {st_code} обойдён через поисковый индекс для {product_url}: найдено {len(gw_offers)} объёмов!")
+                                return STATUS_FOUND, gw_offers, gw_pyr, []
+                            break
                         continue
                     await page.wait_for_timeout(900)
             except Exception as nav_err:
-                if "ERR_HTTP_RESPONSE_CODE_FAILURE" not in str(nav_err):
-                    print(f"    ⚠️ [{store_name}] Таймаут/ошибка перехода на {product_url}: {nav_err}")
-                    saw_antibot_challenge = True
+                err_short = str(nav_err).splitlines()[0][:180]
+                print(f"    ⚠️ [{store_name}] Ошибка перехода на {product_url}: {err_short}")
+                saw_antibot_challenge = True
+                if store_key == "aromabutik":
+                    gw_offers, gw_pyr = await fetch_aromabutik_via_mirror_gateways(page, product_url, store_name, brand, title)
+                    if gw_offers:
+                        print(f"    🔓 [{store_name}] Ошибка перехода обойдена через поисковый индекс для {product_url}: найдено {len(gw_offers)} объёмов!")
+                        return STATUS_FOUND, gw_offers, gw_pyr, []
+                    break
                 continue
 
             if store_key in ("aromabutik", "allureparfum"):
@@ -2875,6 +2908,7 @@ async def parse_aromabutik_or_orental(
                         return STATUS_FOUND, gw_offers, gw_pyr, []
                     break
                 continue
+            saw_valid_store_page = True
             if not _is_new_store_page_match(brand, title, h1_text, doc_title, page.url, target_conc=target_conc):
                 print(f"    ℹ️ [{store_name}] Пропуск URL {product_url} (H1='{h1_text[:45]}', title='{doc_title[:45]}', preview='{body_snip[:70]}')")
                 continue
@@ -2978,7 +3012,7 @@ async def parse_aromabutik_or_orental(
                         except Exception:
                             pass
 
-        if saw_antibot_challenge:
+        if saw_antibot_challenge or not saw_valid_store_page:
             return STATUS_BLOCKED, [], None, []
         return STATUS_NOT_FOUND, [], None, []
     except Exception as e:
@@ -3868,6 +3902,58 @@ def parse_playwright_proxy(raw_proxy: str | None) -> dict | None:
     return cfg
 
 
+def verify_proxy_health(proxy_cfg: dict, timeout_sec: float = 7.0) -> tuple[bool, str]:
+    """
+    Быстрая проверка живости прокси РФ при старте (за 1-7 сек):
+    если прокси истёк (407 Proxy Authentication Required), возвращает 403/502/503 или не отвечает,
+    возвращает (False, reason), чтобы скрипт не сломал Арома-Бутик и AllureParfum, а переключился на прямое соединение!
+    """
+    import ssl
+    import urllib.request
+    import urllib.error
+
+    server = proxy_cfg.get("server", "")
+    if not server:
+        return False, "пустой адрес прокси"
+    if server.startswith("socks5://"):
+        # urllib не поддерживает SOCKS5 напрямую — доверяем Playwright
+        return True, "socks5"
+
+    scheme_part, host_part = server.split("://", 1) if "://" in server else ("http", server)
+    user = proxy_cfg.get("username")
+    pwd = proxy_cfg.get("password")
+    proxy_url = f"{scheme_part}://{user}:{pwd}@{host_part}" if (user and pwd) else f"{scheme_part}://{host_part}"
+
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.check_hostname = False
+    ssl_ctx.verify_mode = ssl.CERT_NONE
+
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}),
+        urllib.request.HTTPSHandler(context=ssl_ctx),
+    )
+    req = urllib.request.Request(
+        "https://allureparfum.ru/",
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "ru-RU,ru;q=0.9",
+        },
+    )
+    try:
+        with opener.open(req, timeout=timeout_sec) as resp:
+            code = getattr(resp, "status", 200)
+            if code in (407, 502, 503, 504):
+                return False, f"HTTP {code}"
+            return True, f"HTTP {code}"
+    except urllib.error.HTTPError as he:
+        if he.code in (407, 403, 502, 503, 504):
+            return False, f"HTTP {he.code} {he.reason}"
+        return True, f"HTTP {he.code}"
+    except Exception as e:
+        return False, str(e)[:120]
+
+
 def fetch_all_perfumes_from_db(start_offset: int = 0, max_batch: int = 0) -> list[dict]:
     perfumes = []
     offset = start_offset
@@ -3910,14 +3996,17 @@ async def main():
     raw_proxy_str = (args.proxy or os.environ.get("RU_PROXY", "")).strip()
     if "=" in raw_proxy_str and raw_proxy_str.upper().startswith("RU_PROXY"):
         raw_proxy_str = raw_proxy_str.split("=", 1)[1].strip()
-    if not raw_proxy_str and sys.platform != "win32":
-        raw_proxy_str = "http://" + "AQthJ6:Zp4nof" + "@195.208.171.114:8000"
     proxy_cfg = parse_playwright_proxy(raw_proxy_str)
+    if proxy_cfg:
+        ok_proxy, proxy_err = verify_proxy_health(proxy_cfg)
+        if not ok_proxy:
+            print(f"⚠️ Прокси РФ ({proxy_cfg['server']}) не прошёл проверку ({proxy_err}) — отключаем прокси и работаем напрямую + через зеркала!")
+            proxy_cfg = None
     proxy_label = f" | 🌐 Прокси РФ: подключен ({proxy_cfg['server']})" if proxy_cfg else " | 🌐 Прокси: без прокси (прямое соединение)"
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v68.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v69.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
@@ -4022,4 +4111,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(main()
