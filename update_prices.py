@@ -1883,7 +1883,7 @@ async def goto_and_pass_js_challenge(page, url: str, timeout_ms: int = 24000):
                 continue
             raise
 
-    if resp and resp.status in (401, 403, 404, 410):
+    if resp and resp.status in (403, 404, 410):
         return resp
 
     for attempt in range(8):
@@ -1902,7 +1902,8 @@ async def goto_and_pass_js_challenge(page, url: str, timeout_ms: int = 24000):
                         title.toLowerCase().includes('ddos-guard') ||
                         title.toLowerCase().includes('just a moment') ||
                         body.includes('сейчас будет выполнена проверка вашего браузера') ||
-                        body.includes('ddos-guard')
+                        body.includes('ddos-guard') ||
+                        Boolean(document.querySelector('script[src*="__qrator"], script[src*="qauth"]'))
                     );
                     return { isChallenge, isEmpty, h1, title };
                 }"""
@@ -1930,7 +1931,7 @@ async def get_or_load_store_brand_cards(page, store_key: str, base_domain: str, 
             return STORE_BRAND_CATALOG_CACHE[cache_key]
 
         slugs = get_store_brand_slugs(brand)
-        if store_key == "aromabutik":
+        if store_key == "aromabutik" and not ACTIVE_RU_RELAY_URL:
             brand_prefixes = ["/brands/"]
         elif store_key == "allureparfum":
             brand_prefixes = ["/brend/"]
@@ -3920,7 +3921,7 @@ def parse_playwright_proxy(raw_proxy: str | None) -> dict | None:
         scheme = "http"
     cfg = {
         "server": f"{scheme}://{host_port}",
-        "bypass": "randewoo.ru,*.randewoo.ru,orental.ru,*.orental.ru,r.jina.ai,api.codetabs.com,api.allorigins.win,corsproxy.io,*.google.com,search.yahoo.com,*.duckduckgo.com,*.bing.com,*.supabase.co",
+        "bypass": "randewoo.ru,*.randewoo.ru,orental.ru,*.orental.ru,functions.yandexcloud.net,*.yandexcloud.net,r.jina.ai,api.codetabs.com,api.allorigins.win,corsproxy.io,*.google.com,search.yahoo.com,*.duckduckgo.com,*.bing.com,*.supabase.co",
     }
     if username and password:
         cfg["username"] = username
@@ -3992,6 +3993,93 @@ def verify_proxy_health(proxy_cfg: dict, timeout_sec: float = 8.0) -> tuple[bool
 
 
 ACTIVE_PROXY_CFG: dict | None = None
+ACTIVE_RU_RELAY_URL: str = ""
+ACTIVE_RU_RELAY_TOKEN: str = "sillage_ru_2026"
+
+
+def _call_ru_relay_sync(relay_url: str, token: str, target_url: str, method: str, headers: dict, body_bytes: bytes | None) -> dict:
+    import base64
+    import urllib.request
+    import ssl
+
+    payload = {
+        "token": token,
+        "url": target_url,
+        "method": method or "GET",
+        "headers": headers or {},
+        "body_b64": base64.b64encode(body_bytes).decode("ascii") if body_bytes else "",
+    }
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        relay_url,
+        data=data,
+        method="POST",
+        headers={"Content-Type": "application/json; charset=utf-8"},
+    )
+    ssl_ctx = ssl.create_default_context()
+    with urllib.request.urlopen(req, timeout=18, context=ssl_ctx) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+
+async def attach_yandex_ru_relay_routes(context, relay_url: str, token: str):
+    """
+    Перехватывает запросы Chromium к aroma-butik.ru и прогоняет их через российскую Yandex Cloud Function
+    (включая /__qrator/qauth.js и Set-Cookie), чтобы браузер сам прошёл Qrator-проверку с московского IP!
+    Картинки, шрифты и стили отсекаем для максимальной скорости.
+    """
+    import base64
+
+    SKIP_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".woff", ".woff2", ".ttf", ".eot", ".css", ".mp4")
+
+    async def _handle_route(route):
+        req = route.request
+        u = req.url
+        u_path = u.split("?", 1)[0].lower()
+        res_type = req.resource_type
+        # Пропускаем/отсекаем статику, кроме скриптов Qrator и основных страниц
+        if res_type in ("image", "media", "font", "stylesheet") or u_path.endswith(SKIP_EXTS):
+            await route.abort()
+            return
+        if res_type == "script" and "__qrator" not in u_path and "qauth" not in u_path:
+            await route.abort()
+            return
+
+        fwd_headers = {}
+        for k, v in (req.headers or {}).items():
+            kl = k.lower()
+            if kl in ("cookie", "referer", "origin", "content-type", "accept", "accept-language", "x-requested-with"):
+                fwd_headers[k] = v
+
+        raw_post = req.post_data_buffer
+        try:
+            res = await asyncio.to_thread(
+                _call_ru_relay_sync, relay_url, token, u, req.method, fwd_headers, raw_post
+            )
+            st = int(res.get("status") or 0)
+            if st <= 0:
+                await route.abort()
+                return
+            resp_headers = {}
+            set_cookies = []
+            for pair in (res.get("headers") or []):
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    continue
+                hk, hv = str(pair[0]), str(pair[1])
+                hkl = hk.lower()
+                if hkl in ("content-encoding", "transfer-encoding", "content-length", "connection"):
+                    continue
+                if hkl == "set-cookie":
+                    set_cookies.append(hv)
+                else:
+                    resp_headers[hk] = hv
+            if set_cookies:
+                resp_headers["set-cookie"] = "\n".join(set_cookies)
+            body_bytes = base64.b64decode(res.get("body_b64") or "") if res.get("body_b64") else (res.get("html") or "").encode("utf-8")
+            await route.fulfill(status=st, headers=resp_headers, body=body_bytes)
+        except Exception:
+            await route.abort()
+
+    await context.route("**/*aroma-butik.ru/**", _handle_route)
 
 
 def _fetch_html_via_http_proxy(url: str, proxy_cfg: dict | None = None, timeout_sec: float = 12.0) -> tuple[int, str, str]:
@@ -4137,13 +4225,16 @@ async def main():
             proxy_cfg = None
         else:
             print(f"✅ Прокси РФ ({proxy_cfg['server']}, авторизация={'да' if has_auth else 'нет'}) проверен успешно ({proxy_err})")
-    global ACTIVE_PROXY_CFG
+    global ACTIVE_PROXY_CFG, ACTIVE_RU_RELAY_URL, ACTIVE_RU_RELAY_TOKEN
     ACTIVE_PROXY_CFG = proxy_cfg
-    proxy_label = f" | 🌐 Прокси РФ: подключен ({proxy_cfg['server']})" if proxy_cfg else " | 🌐 Прокси: без прокси (прямое соединение)"
+    ACTIVE_RU_RELAY_URL = (os.environ.get("RU_RELAY_URL") or "https://functions.yandexcloud.net/d4ei70rrv3jioggqbpde").strip()
+    ACTIVE_RU_RELAY_TOKEN = (os.environ.get("RU_RELAY_TOKEN") or "sillage_ru_2026").strip()
+    relay_label = " | ☁️ Yandex RU Relay: активен" if ACTIVE_RU_RELAY_URL else ""
+    proxy_label = (f" | 🌐 Прокси РФ: подключен ({proxy_cfg['server']})" if proxy_cfg else " | 🌐 Прокси: без прокси") + relay_label
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v72.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v73.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
@@ -4235,6 +4326,8 @@ async def main():
         await context.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
         )
+        if ACTIVE_RU_RELAY_URL:
+            await attach_yandex_ru_relay_routes(context, ACTIVE_RU_RELAY_URL, ACTIVE_RU_RELAY_TOKEN)
 
         active_workers = min(workers_cnt, max(1, len(perfumes)))
         tasks = [
