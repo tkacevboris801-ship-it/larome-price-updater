@@ -123,8 +123,8 @@ STATUS_BLOCKED = "BLOCKED"
 # Умная защита от потери времени на облачных серверах:
 # Если магазин выдал 6 подряд блокировок антибота (STATUS_BLOCKED), ставим его на паузу на 20 минут,
 # чтобы поток не тратил по 25 секунд впустую на каждом парфюме и успевал пройти всю базу за 1–1.5 часа!
-STORE_BLOCK_STREAK: dict[str, int] = {"randewoo": 0, "goldapple": 0, "rivegauche": 0, "letoile": 0, "aromabutik": 0, "orental": 0, "allureparfum": 0}
-STORE_COOLDOWN_UNTIL: dict[str, float] = {"randewoo": 0.0, "goldapple": 0.0, "rivegauche": 0.0, "letoile": 0.0, "aromabutik": 0.0, "orental": 0.0, "allureparfum": 0.0}
+STORE_BLOCK_STREAK: dict[str, int] = {"randewoo": 0, "goldapple": 0, "rivegauche": 0, "letoile": 0, "discenter": 0, "orental": 0, "allureparfum": 0}
+STORE_COOLDOWN_UNTIL: dict[str, float] = {"randewoo": 0.0, "goldapple": 0.0, "rivegauche": 0.0, "letoile": 0.0, "discenter": 0.0, "orental": 0.0, "allureparfum": 0.0}
 
 
 def is_store_on_cooldown(store_code: str) -> bool:
@@ -2816,6 +2816,291 @@ async def fetch_aromabutik_via_mirror_gateways(page, product_url: str, store_nam
     return [], None
 
 
+DISCENTER_INDEX_LOCK = asyncio.Lock()
+DISCENTER_BRAND_INDEX_CACHE: dict[str, list[str]] | None = None
+DISCENTER_BRAND_PRODUCTS_LOCKS: dict[str, asyncio.Lock] = {}
+DISCENTER_BRAND_PRODUCTS_CACHE: dict[str, list[dict]] = {}
+
+
+def _decode_discenter_html(raw_bytes: bytes, content_type: str = "") -> str:
+    ct_low = (content_type or "").lower()
+    if "1251" in ct_low:
+        return raw_bytes.decode("cp1251", errors="ignore")
+    head_snip = raw_bytes[:2048].decode("latin1", errors="ignore").lower()
+    if "charset=windows-1251" in head_snip or "charset=cp1251" in head_snip:
+        return raw_bytes.decode("cp1251", errors="ignore")
+    return raw_bytes.decode("utf-8", errors="ignore")
+
+
+def _fetch_discenter_http_sync(url: str, timeout_sec: float = 12.0) -> tuple[int, str, str]:
+    import gzip
+    import http.client
+    import ssl
+    from urllib.parse import urlparse, urljoin as _urljoin
+
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.check_hostname = False
+    ssl_ctx.verify_mode = ssl.CERT_NONE
+
+    current_url = url
+    for _ in range(4):
+        parsed = urlparse(current_url)
+        scheme = (parsed.scheme or "https").lower()
+        host = parsed.hostname or "www.discenter.ru"
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        headers = {
+            "Host": host,
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+            "Accept-Encoding": "gzip, identity",
+            "Connection": "close",
+        }
+        conn = None
+        try:
+            conn = (
+                http.client.HTTPSConnection(host, port, timeout=timeout_sec, context=ssl_ctx)
+                if scheme == "https"
+                else http.client.HTTPConnection(host, port, timeout=timeout_sec)
+            )
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+            code = resp.status
+            loc = resp.getheader("Location")
+            ct = resp.getheader("Content-Type") or ""
+            enc = (resp.getheader("Content-Encoding") or "").lower()
+            raw = resp.read()
+            if code in (301, 302, 303, 307, 308) and loc:
+                current_url = _urljoin(current_url, loc)
+                continue
+            if "gzip" in enc:
+                try:
+                    raw = gzip.decompress(raw)
+                except Exception:
+                    pass
+            html = _decode_discenter_html(raw, ct)
+            return code, current_url, html
+        except Exception as e:
+            return 0, current_url, f"__ERR__:{str(e)[:140]}"
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return 0, current_url, ""
+
+
+def extract_discenter_offers_from_html(html_content: str, target_url: str) -> list[dict]:
+    """
+    Точный парсер таблицы цен Discenter.ru:
+    - Берёт ТОЛЬКО строки в наличии (со словом «купить», без «уведомить» / «нет в наличии»);
+    - Отсекает тестеры, пробники, отливанты, спреи д/тела, флаконы б/спрея и б/упаковки, уценку, наборы и объёмы > 250 мл или < 15 мл.
+    """
+    soup = BeautifulSoup(html_content, "html.parser")
+    by_vol: dict[str, dict] = {}
+
+    BAD_DC_WORDS = (
+        "уведомить", "нет в наличии", "распродано", "под заказ",
+        "тестер", "tester", "пробник", "отливант", "распив", "виал", "vial",
+        "сэмпл", "семпл", "sample", "миниатюра", "уценка", "уценен",
+        "б/спрея", "без спрея", "б/упаковки", "без упаковки", "б/крышки", "без крышки",
+        "спрей д/тела", "д/тела", "для тела", "для волос", "для лица", "после бритья",
+        "дезодорант", "гель", "лосьон", "крем", "мыло", "свеча", "диффузор",
+        "набор", "рефил", "запаска", "сменный", "масло", "дымка", "мист", "вуаль",
+    )
+
+    def _register(vol_fl: float, price_int: int):
+        if vol_fl < 15.0 or vol_fl > 250.0:
+            return
+        if price_int < 1500 or price_int > 180000:
+            return
+        if vol_fl >= 30.0 and (price_int < 2200 or (price_int / vol_fl) < 22.0):
+            return
+        v_str = format_vol(vol_fl)
+        if not v_str:
+            return
+        if v_str not in by_vol or price_int < by_vol[v_str]["price"]:
+            by_vol[v_str] = {
+                "store_name": "Discenter",
+                "volume": v_str,
+                "price": price_int,
+                "store_url": target_url,
+            }
+
+    def _parse_dc_row_text(row_txt: str):
+        low = row_txt.lower()
+        if "купить" not in low:
+            return
+        if ("мл" not in low and "ml" not in low) or ("руб" not in low and "₽" not in low):
+            return
+        if any(bw in low for bw in BAD_DC_WORDS):
+            return
+        # Если в строке 2+ объёма или 2+ кнопки купить — это родительский контейнер, пропускаем
+        if len(re.findall(r"(?i)\bкупить\b", row_txt)) > 1:
+            return
+        vol_m = re.search(r"\b(\d{1,4}(?:[.,]\d)?)\s*(?:мл|ml)\.?(?:\b|\s|,|$)", row_txt, re.IGNORECASE)
+        if not vol_m:
+            return
+        vol_fl = float(vol_m.group(1).replace(",", "."))
+        joined = re.sub(r"\b(\d{1,3})[\s\xa0\u202f]+(\d{3})\b", r"\1\2", row_txt)
+        prices = [
+            int(p)
+            for p in re.findall(r"\b(\d{4,6})\s*(?:руб\.?|₽|р\.)", joined, re.IGNORECASE)
+            if 1500 <= int(p) <= 180000
+        ]
+        if prices:
+            _register(vol_fl, min(prices))
+
+    # 1. Проход по строкам таблицы/блоков цен
+    for el in soup.select("tr, li, div"):
+        txt = el.get_text(" ", strip=True)
+        if 12 <= len(txt) <= 220:
+            _parse_dc_row_text(txt)
+
+    # 2. Резервный текстовый проход по секции ЦЕНЫ ... ОПИСАНИЕ
+    if not by_vol:
+        full_txt = soup.get_text(" ", strip=True)
+        m_sec = re.search(r"(?i)ЦЕНЫ\s+(.*?)(?:Отобразить\s+вс[её]|ОПИСАНИЕ|ОТЗЫВЫ|$)", full_txt)
+        sec_txt = m_sec.group(1) if m_sec else full_txt
+        for m_item in re.finditer(
+            r"(?i)([^;\n]{0,70}?\b\d{1,4}(?:[.,]\d)?\s*(?:мл|ml)\b[^;\n]{0,40}?купить\s+\d[\d\s]{2,7}\s*(?:руб\.?|₽))",
+            sec_txt,
+        ):
+            _parse_dc_row_text(m_item.group(1))
+
+    return list(by_vol.values())
+
+
+async def _ensure_discenter_brand_index() -> dict[str, list[str]]:
+    global DISCENTER_BRAND_INDEX_CACHE
+    async with DISCENTER_INDEX_LOCK:
+        if DISCENTER_BRAND_INDEX_CACHE is not None:
+            return DISCENTER_BRAND_INDEX_CACHE
+        idx: dict[str, list[str]] = {}
+        for start_u in ("https://www.discenter.ru/", "https://www.discenter.ru/man.htm"):
+            code, _, html = await asyncio.to_thread(_fetch_discenter_http_sync, start_u, 14.0)
+            if code != 200 or not html:
+                continue
+            soup = BeautifulSoup(html, "html.parser")
+            for a in soup.select("a[href]"):
+                href = (a.get("href") or "").strip()
+                m = re.search(r"(?:^|/)(women|man)-(\d+)-([a-z0-9-]+)\.htm$", href, re.IGNORECASE)
+                if not m:
+                    continue
+                full_u = urljoin("https://www.discenter.ru/", href)
+                slug_key = canonical_brand_slug(m.group(3))
+                text_key = canonical_brand_slug(a.get_text(" ", strip=True))
+                for k in {slug_key, text_key}:
+                    if not k:
+                        continue
+                    lst = idx.setdefault(k, [])
+                    if full_u not in lst:
+                        lst.append(full_u)
+        DISCENTER_BRAND_INDEX_CACHE = idx
+        return idx
+
+
+async def _get_discenter_brand_products(brand: str) -> list[dict]:
+    b_key = canonical_brand_slug(brand)
+    if not b_key:
+        return []
+    if b_key not in DISCENTER_BRAND_PRODUCTS_LOCKS:
+        DISCENTER_BRAND_PRODUCTS_LOCKS[b_key] = asyncio.Lock()
+    async with DISCENTER_BRAND_PRODUCTS_LOCKS[b_key]:
+        if b_key in DISCENTER_BRAND_PRODUCTS_CACHE:
+            return DISCENTER_BRAND_PRODUCTS_CACHE[b_key]
+        brand_idx = await _ensure_discenter_brand_index()
+        brand_urls = list(brand_idx.get(b_key) or [])
+        if not brand_urls:
+            # Мягкий поиск по подстроке бренда (например "byredo" -> "byredoparfums")
+            for k, urls in brand_idx.items():
+                if (len(b_key) >= 4 and (b_key in k or k in b_key)):
+                    for u in urls:
+                        if u not in brand_urls:
+                            brand_urls.append(u)
+                    if len(brand_urls) >= 3:
+                        break
+        products: list[dict] = []
+        seen_u: set[str] = set()
+        for bu in brand_urls[:4]:
+            code, _, html = await asyncio.to_thread(_fetch_discenter_http_sync, bu, 12.0)
+            if code != 200 or not html:
+                continue
+            soup = BeautifulSoup(html, "html.parser")
+            for a in soup.select("a[href]"):
+                href = (a.get("href") or "").strip()
+                m = re.search(r"(?:^|/)(\d+)-(?:women|man)-([a-z0-9-]+)\.htm$", href, re.IGNORECASE)
+                if not m:
+                    continue
+                full_u = urljoin("https://www.discenter.ru/", href)
+                if full_u in seen_u:
+                    continue
+                seen_u.add(full_u)
+                txt = a.get_text(" ", strip=True)
+                products.append({"url": full_u, "text": txt, "slug": m.group(2)})
+        DISCENTER_BRAND_PRODUCTS_CACHE[b_key] = products
+        return products
+
+
+async def parse_discenter(
+    brand: str,
+    title: str,
+    known_url: str | None = None,
+    target_conc: str | None = None,
+) -> tuple[str, list[dict], dict | None, list[dict]]:
+    """
+    Молниеносный парсер Discenter.ru через прямой HTTP (без браузера, без прокси, без Qrator):
+    1) Если есть сохранённый known_url -> открывает карточку за 1 запрос (~0.3с);
+    2) Иначе находит точную карточку в кэшированном каталоге бренда и парсит живую таблицу ЦЕНЫ.
+    """
+    try:
+        candidate_urls: list[str] = []
+        if known_url and "discenter.ru" in known_url and known_url.endswith(".htm"):
+            candidate_urls.append(known_url.split("?")[0])
+
+        brand_prods = await _get_discenter_brand_products(brand)
+        for prod in brand_prods:
+            p_txt = prod["text"]
+            p_slug = prod["slug"]
+            if is_strict_match(f"{brand} {p_txt}", brand, title, p_slug, check_flankers=True, target_conc=target_conc):
+                if prod["url"] not in candidate_urls:
+                    candidate_urls.append(prod["url"])
+
+        if not candidate_urls:
+            # Если индекс бренда вообще не загрузился из-за сбоя сети — не стираем БД
+            if DISCENTER_BRAND_INDEX_CACHE is not None and len(DISCENTER_BRAND_INDEX_CACHE) == 0:
+                return STATUS_BLOCKED, [], None, []
+            return STATUS_NOT_FOUND, [], None, []
+
+        saw_valid = False
+        saw_err = False
+        for prod_url in candidate_urls[:4]:
+            code, final_u, html = await asyncio.to_thread(_fetch_discenter_http_sync, prod_url, 12.0)
+            if code in (404, 410):
+                saw_valid = True
+                continue
+            if code != 200 or not html or html.startswith("__ERR__:"):
+                print(f"    ⚠️ [Discenter] HTTP {code} на {prod_url}")
+                saw_err = True
+                continue
+            saw_valid = True
+            base_u = final_u.split("?")[0]
+            offers = extract_discenter_offers_from_html(html, base_u)
+            if offers:
+                return STATUS_FOUND, offers, extract_pyramid_from_html(html), []
+
+        if saw_err and not saw_valid:
+            return STATUS_BLOCKED, [], None, []
+        return STATUS_NOT_FOUND, [], None, []
+    except Exception as e:
+        print(f"    ⚠️ [Discenter] Ошибка при проверке {brand} — {title}: {e}")
+        return STATUS_BLOCKED, [], None, []
+
+
 async def parse_aromabutik_or_orental(
     page,
     store_cfg: dict,
@@ -3623,15 +3908,12 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
                 "card_sel": '[class*="product"], [class*="item"], [class*="catalog"], article',
             },
             {
-                "key": "aromabutik",
-                "name": "Арома-Бутик",
-                "base": "https://www.aroma-butik.ru",
-                "search_url": f"https://www.aroma-butik.ru/search.php?phrase={encoded_plus}",
-                "search_urls": [
-                    f"https://www.aroma-butik.ru/search.php?phrase={encoded_plus}",
-                    f"https://www.aroma-butik.ru/search?q={encoded_plus}",
-                ],
-                "card_sel": '[class*="product"], [class*="item"], [class*="goods"], article',
+                "key": "discenter",
+                "name": "Discenter",
+                "base": "https://www.discenter.ru",
+                "search_url": f"https://www.discenter.ru/",
+                "search_urls": [],
+                "card_sel": "tr, li, div",
             },
             {
                 "key": "allureparfum",
@@ -3653,13 +3935,22 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
                 blocked_stores.append(st_title)
                 continue
             try:
-                ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_aromabutik_or_orental(
-                    page, ext_st, brand, title, known_urls.get(st_title), target_conc=target_conc
-                )
-                if ext_status == STATUS_NOT_FOUND and known_urls.get(st_title):
-                    ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_aromabutik_or_orental(
-                        page, ext_st, brand, title, None, target_conc=target_conc
+                if st_key == "discenter":
+                    ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_discenter(
+                        brand, title, known_urls.get(st_title), target_conc=target_conc
                     )
+                    if ext_status == STATUS_NOT_FOUND and known_urls.get(st_title):
+                        ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_discenter(
+                            brand, title, None, target_conc=target_conc
+                        )
+                else:
+                    ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_aromabutik_or_orental(
+                        page, ext_st, brand, title, known_urls.get(st_title), target_conc=target_conc
+                    )
+                    if ext_status == STATUS_NOT_FOUND and known_urls.get(st_title):
+                        ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_aromabutik_or_orental(
+                            page, ext_st, brand, title, None, target_conc=target_conc
+                        )
                 record_store_status(st_key, ext_status)
                 if ext_status == STATUS_FOUND:
                     found_offers.extend(ext_offers)
@@ -3778,7 +4069,7 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
         # 5. Запись цен в БД
         # Очищаем в БД ТОЛЬКО те магазины, которые вернули новые цены (found_offers) или явно подтвердили отсутствие товара (confirmed_not_found_stores)!
         # Если магазин временно словил таймаут/антибот (blocked_stores), его существующие цены в БД СОХРАНЯЮТСЯ и никогда не стираются!
-        stores_to_clean = list({off["store_name"] for off in found_offers} | set(confirmed_not_found_stores))
+        stores_to_clean = list({off["store_name"] for off in found_offers} | set(confirmed_not_found_stores) | {"Арома-Бутик"})
         for st_name in stores_to_clean:
             safe_db(
                 supabase.table("perfume_prices")
@@ -3920,7 +4211,7 @@ def parse_playwright_proxy(raw_proxy: str | None) -> dict | None:
         scheme = "http"
     cfg = {
         "server": f"{scheme}://{host_port}",
-        "bypass": "randewoo.ru,*.randewoo.ru,orental.ru,*.orental.ru,functions.yandexcloud.net,*.yandexcloud.net,r.jina.ai,api.codetabs.com,api.allorigins.win,corsproxy.io,*.google.com,search.yahoo.com,*.duckduckgo.com,*.bing.com,*.supabase.co",
+        "bypass": "randewoo.ru,*.randewoo.ru,orental.ru,*.orental.ru,discenter.ru,*.discenter.ru,functions.yandexcloud.net,*.yandexcloud.net,r.jina.ai,api.codetabs.com,api.allorigins.win,corsproxy.io,*.google.com,search.yahoo.com,*.duckduckgo.com,*.bing.com,*.supabase.co",
     }
     if username and password:
         cfg["username"] = username
@@ -4234,7 +4525,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v74.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v75.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
