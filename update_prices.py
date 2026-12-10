@@ -2841,6 +2841,38 @@ async def parse_aromabutik_or_orental(
 
         saw_antibot_challenge = False
         saw_valid_store_page = False
+
+        # Быстрый чистый HTTP(S)-парсинг для Арома-Бутик через российский прокси:
+        # сайт отдаёт HTTP 200 на обычный HTTPS-запрос через прокси РФ, но режет headless-Chromium ошибкой HTTP 401!
+        if store_key == "aromabutik":
+            for product_url, _ in candidate_urls[:6]:
+                h_code, final_u, h_html = await asyncio.to_thread(
+                    _fetch_html_via_http_proxy, product_url, ACTIVE_PROXY_CFG, 12.0
+                )
+                if h_code in (404, 410):
+                    saw_valid_store_page = True
+                    continue
+                if h_code == 200 and h_html and not h_html.startswith("__ERR__:"):
+                    soup_h = BeautifulSoup(h_html, "html.parser")
+                    h1_el = soup_h.find("h1")
+                    h1_t = h1_el.get_text(" ", strip=True) if h1_el else ""
+                    title_el = soup_h.find("title")
+                    doc_t = title_el.get_text(" ", strip=True) if title_el else ""
+                    low_h = f"{h1_t} {doc_t} {h_html[:800]}".lower()
+                    if any(w in low_h for w in ("403 error forbidden", "доступ к сайту", "ddos-guard", "проверка вашего", "access denied")):
+                        saw_antibot_challenge = True
+                        continue
+                    saw_valid_store_page = True
+                    if not _is_new_store_page_match(brand, title, h1_t, doc_t, final_u, target_conc=target_conc):
+                        continue
+                    base_u = final_u.split("?")[0]
+                    h_offers = extract_multi_row_store_offers_from_html(h_html, store_name, base_u)
+                    if h_offers:
+                        return STATUS_FOUND, h_offers, extract_pyramid_from_html(h_html), []
+                    print(f"    🔎 [{store_name}] HTTP 200 на {base_u} (H1='{h1_t[:45]}', htmlLen={len(h_html)}), флаконов не найдено.")
+                elif h_code in (401, 403, 407, 429, 500, 502, 503):
+                    saw_antibot_challenge = True
+
         for product_url, _ in candidate_urls[:6]:
             st_code = 0
             try:
@@ -3949,6 +3981,100 @@ def verify_proxy_health(proxy_cfg: dict, timeout_sec: float = 8.0) -> tuple[bool
                 pass
 
 
+ACTIVE_PROXY_CFG: dict | None = None
+
+
+def _fetch_html_via_http_proxy(url: str, proxy_cfg: dict | None = None, timeout_sec: float = 12.0) -> tuple[int, str, str]:
+    """
+    Быстрый прямой HTTP(S)-запрос через российский прокси (честный HTTPS CONNECT + Proxy-Authorization)
+    или напрямую. Обходит детектор headless-Chromium (HTTP 401/403 на aroma-butik.ru), возвращая
+    живой HTML страницы напрямую с сервера магазина.
+    Возвращает (status_code, final_url, html_text).
+    """
+    import base64
+    import gzip
+    import http.client
+    import ssl
+    from urllib.parse import urlparse, urljoin as _urljoin
+
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.check_hostname = False
+    ssl_ctx.verify_mode = ssl.CERT_NONE
+
+    current_url = url
+    for _hop in range(4):
+        parsed = urlparse(current_url)
+        scheme = (parsed.scheme or "https").lower()
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        req_headers = {
+            "Host": host,
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+            "Accept-Encoding": "gzip, identity",
+            "Connection": "close",
+            "Upgrade-Insecure-Requests": "1",
+        }
+
+        conn = None
+        try:
+            use_proxy = bool(proxy_cfg and proxy_cfg.get("server") and not str(proxy_cfg.get("server")).startswith("socks5://"))
+            if use_proxy:
+                server = str(proxy_cfg["server"])
+                host_part = server.split("://", 1)[1] if "://" in server else server
+                p_host, p_port_s = host_part.rsplit(":", 1)
+                p_port = int(p_port_s)
+                tunnel_headers = {}
+                if proxy_cfg.get("username") and proxy_cfg.get("password"):
+                    tok = base64.b64encode(f"{proxy_cfg['username']}:{proxy_cfg['password']}".encode("utf-8")).decode("ascii")
+                    tunnel_headers["Proxy-Authorization"] = f"Basic {tok}"
+                if scheme == "https":
+                    conn = http.client.HTTPSConnection(p_host, p_port, timeout=timeout_sec, context=ssl_ctx)
+                    conn.set_tunnel(host, port, headers=tunnel_headers)
+                    conn.request("GET", path, headers=req_headers)
+                else:
+                    conn = http.client.HTTPConnection(p_host, p_port, timeout=timeout_sec)
+                    if tunnel_headers:
+                        req_headers.update(tunnel_headers)
+                    conn.request("GET", current_url, headers=req_headers)
+            else:
+                if scheme == "https":
+                    conn = http.client.HTTPSConnection(host, port, timeout=timeout_sec, context=ssl_ctx)
+                else:
+                    conn = http.client.HTTPConnection(host, port, timeout=timeout_sec)
+                conn.request("GET", path, headers=req_headers)
+
+            resp = conn.getresponse()
+            code = resp.status
+            loc = resp.getheader("Location")
+            raw_bytes = resp.read()
+            enc = (resp.getheader("Content-Encoding") or "").lower()
+            if code in (301, 302, 303, 307, 308) and loc:
+                current_url = _urljoin(current_url, loc)
+                continue
+            if "gzip" in enc:
+                try:
+                    raw_bytes = gzip.decompress(raw_bytes)
+                except Exception:
+                    pass
+            html = raw_bytes.decode("utf-8", errors="ignore")
+            return code, current_url, html
+        except Exception as e:
+            return 0, current_url, f"__ERR__:{str(e)[:160]}"
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return 0, current_url, ""
+
+
 def fetch_all_perfumes_from_db(start_offset: int = 0, max_batch: int = 0) -> list[dict]:
     perfumes = []
     offset = start_offset
@@ -4001,11 +4127,13 @@ async def main():
             proxy_cfg = None
         else:
             print(f"✅ Прокси РФ ({proxy_cfg['server']}, авторизация={'да' if has_auth else 'нет'}) проверен успешно ({proxy_err})")
+    global ACTIVE_PROXY_CFG
+    ACTIVE_PROXY_CFG = proxy_cfg
     proxy_label = f" | 🌐 Прокси РФ: подключен ({proxy_cfg['server']})" if proxy_cfg else " | 🌐 Прокси: без прокси (прямое соединение)"
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v70.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v71.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
