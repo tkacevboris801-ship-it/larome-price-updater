@@ -1389,20 +1389,28 @@ def _enrich_randewoo_with_browser(
         )
 
         rw_limit = len(pids_to_enrich) if is_test_mode else int(os.environ.get("RANDEWOO_LIVE_LIMIT", "400"))
-        for pid in pids_to_enrich[:rw_limit]:
+        max_sec = int(os.environ.get("LIVE_ENRICH_MAX_SECONDS", "1200"))
+        t_start = time.monotonic()
+        target_pids = pids_to_enrich[:rw_limit]
+        for idx, pid in enumerate(target_pids, 1):
+            if not is_test_mode and (time.monotonic() - t_start) >= max_sec:
+                print(f"   ⏱️ [Randewoo] Достигнут лимит времени live-обогащения ({max_sec}с) на {idx-1}/{len(target_pids)} — переходим к сохранению в БД.")
+                break
+            if not is_test_mode and idx % 50 == 0:
+                print(f"   ⏳ [Randewoo] Live-обогащение: {idx}/{len(target_pids)} (обновлено {updated_cnt}, {int(time.monotonic()-t_start)}с)...")
             sample_off = next(iter(offers_by_perfume[pid].values()))
             s_url = sample_off.get("store_url") or ""
             if "randewoo.ru/product/" not in s_url:
                 continue
             try:
-                page.goto(s_url, wait_until="domcontentloaded", timeout=25000)
+                page.goto(s_url, wait_until="domcontentloaded", timeout=18000)
                 try:
                     page.wait_for_selector(
                         ".b-productVariants__item, .product-variants__item, li[data-variant-id], .s-product__variants-item",
-                        timeout=12000,
+                        timeout=8000,
                     )
                 except Exception:
-                    page.wait_for_timeout(3500)
+                    page.wait_for_timeout(2000)
                 dom_rows = page.evaluate(
                     r"""() => {
                         const sel = [
@@ -1524,16 +1532,16 @@ def enrich_store_offers_live(
         if store_name == "Рив Гош" and offer_id:
             api_url = f"https://api.rivegauche.ru/rg/v1/newRG/products/{offer_id}?fields=FULL"
             use_px = False
-            st, raw = _http_get_text(api_url, accept="application/json", timeout=10, use_proxy=False, referer="https://rivegauche.ru/")
+            st, raw = _http_get_text(api_url, accept="application/json", timeout=6, use_proxy=False, referer="https://rivegauche.ru/")
             if st != 200 or not raw:
                 use_px = True
-                st, raw = _http_get_text(api_url, accept="application/json", timeout=12, use_proxy=True, referer="https://rivegauche.ru/")
+                st, raw = _http_get_text(api_url, accept="application/json", timeout=8, use_proxy=True, referer="https://rivegauche.ru/")
             if st == 200 and raw:
                 def _fetch_var(vcode: str) -> str | None:
                     vst, vraw = _http_get_text(
                         f"https://api.rivegauche.ru/rg/v1/newRG/products/{vcode}?fields=FULL",
                         accept="application/json",
-                        timeout=10,
+                        timeout=6,
                         use_proxy=use_px,
                         referer="https://rivegauche.ru/",
                     )
@@ -1556,19 +1564,24 @@ def enrich_store_offers_live(
 
         if store_name == "Л'Этуаль" and offer_id:
             api_url = f"https://www.letu.ru/s/api/product/v2/product-detail/{offer_id}?pushSite=storeMobileRU"
-            st, raw = _http_get_text(api_url, accept="application/json", timeout=10, use_proxy=False, referer="https://www.letu.ru/")
+            st, raw = _http_get_text(api_url, accept="application/json", timeout=6, use_proxy=False, referer="https://www.letu.ru/")
             if st != 200 or not raw:
-                st, raw = _http_get_text(api_url, accept="application/json", timeout=12, use_proxy=True, referer="https://www.letu.ru/")
+                st, raw = _http_get_text(api_url, accept="application/json", timeout=8, use_proxy=True, referer="https://www.letu.ru/")
             parsed = parse_letual_api_json(raw or "", s_url)
             return pid, parsed, f"API HTTP={st}, vols={sorted(parsed.keys())}"
 
         return pid, {}, "skip"
 
     updated_cnt = 0
+    done_cnt = 0
     diag_logs: list[str] = []
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    max_sec = int(os.environ.get("LIVE_ENRICH_MAX_SECONDS", "1200"))
+    t_start = time.monotonic()
+    stop_flag = False
+    with ThreadPoolExecutor(max_workers=16) as pool:
         futs = [pool.submit(_enrich_one, pid) for pid in pids_to_enrich]
         for fut in as_completed(futs):
+            done_cnt += 1
             try:
                 pid, live_map, diag = fut.result()
                 if is_test_mode and len(diag_logs) < 3:
@@ -1581,6 +1594,16 @@ def enrich_store_offers_live(
                     updated_cnt += 1
             except Exception:
                 pass
+            if not is_test_mode and done_cnt % 200 == 0:
+                print(f"   ⏳ [{store_name}] Live-обогащение: {done_cnt}/{len(pids_to_enrich)} (обновлено {updated_cnt}, {int(time.monotonic()-t_start)}с)...")
+            if not is_test_mode and (time.monotonic() - t_start) >= max_sec:
+                print(f"   ⏱️ [{store_name}] Достигнут лимит времени live-обогащения ({max_sec}с) на {done_cnt}/{len(pids_to_enrich)} — переходим к сохранению в БД.")
+                stop_flag = True
+                for rem in futs:
+                    rem.cancel()
+                break
+        if stop_flag:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     if is_test_mode or updated_cnt > 0:
         print(f"   ✨ [{store_name}] Live-обогащение объёмов/цен с сайта: обновлено {updated_cnt} из {len(pids_to_enrich)} ароматов.")
@@ -1655,12 +1678,19 @@ def sync_store_offers_to_supabase(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Быстрая синхронизация цен из официальных XML/YML фидов (Золотое Яблоко, Рив Гош, Л'Этуаль)")
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+    parser = argparse.ArgumentParser(description="Быстрая синхронизация цен из официальных XML/YML фидов (Золотое Яблоко, Рив Гош, Л'Этуаль, Randewoo)")
+    parser.add_argument("--store", default="", help="Опционально: синхронизировать только один магазин (Золотое Яблоко / Рив Гош / Л'Этуаль / Randewoo)")
     parser.add_argument("query", nargs="*", help="Необязательный фильтр для быстрого теста 1 аромата")
     args = parser.parse_args()
 
     search_q = " ".join(args.query).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v1.8{' (тест: ' + search_q + ')' if search_q else ''}...")
+    only_store = (args.store or "").strip()
+    scope_txt = f" [{only_store}]" if only_store else ""
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v1.9{scope_txt}{' (тест: ' + search_q + ')' if search_q else ''}...")
 
     perfumes = fetch_all_perfumes_from_db(search_query=search_q)
     if not perfumes:
@@ -1672,7 +1702,15 @@ def main():
     all_checked_ids = [str(p["id"]) for p in perfumes]
     perfume_names_by_id = {str(p["id"]): f"{p.get('brand', '')} — {p.get('title', '')}" for p in perfumes}
 
-    for store_name, feed_urls in DEFAULT_FEEDS:
+    selected_feeds = [
+        (sn, urls) for sn, urls in DEFAULT_FEEDS
+        if not only_store or sn.lower() == only_store.lower()
+    ]
+    if not selected_feeds:
+        print(f"⚠️ Магазин '{only_store}' не найден в списке фидов.")
+        return
+
+    for store_name, feed_urls in selected_feeds:
         offers_by_perfume: dict[str, dict[str, dict]] = defaultdict(dict)
         total_valid_store_offers = 0
         near_misses: list[str] = []
