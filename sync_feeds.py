@@ -696,7 +696,14 @@ def iter_xml_feed_offers(xml_path: str, store_name: str, debug_query: str = ""):
 
             # Парсим объём (передаём уже развёрнутый clean_url, чтобы поймать хвост -30/-50/-100 у Рив Гош)
             vol_float = extract_volume_from_offer(name, model, params, description, clean_url)
-            if not vol_float or vol_float < 10.0:
+            is_rw_seed_only = False
+            if store_name == "Randewoo" and (not vol_float or vol_float < 15.0):
+                if "randewoo.ru/product/" in clean_url:
+                    is_rw_seed_only = True
+                else:
+                    reject_stats["randewoo_decant"] += 1
+                    continue
+            elif not vol_float or vol_float < 10.0:
                 reject_stats["no_volume"] += 1
                 if len(sample_rejected) < 3 and cat_id in perfume_cat_ids:
                     desc_snip = re.sub(r"\s+", " ", description)[:100]
@@ -704,17 +711,9 @@ def iter_xml_feed_offers(xml_path: str, store_name: str, debug_query: str = ""):
                         f"no_vol: {full_label[:60]} | tags={sorted(set(child_tags))} | desc='{desc_snip}' | url='{clean_url[:70]}'"
                     )
                 continue
-            if vol_float >= 30.0 and (price_clean < 2200 or (price_clean / vol_float) < 22.0):
+            if not is_rw_seed_only and vol_float and vol_float >= 30.0 and (price_clean < 2200 or (price_clean / vol_float) < 22.0):
                 reject_stats["low_price_per_ml"] += 1
                 continue
-
-            is_rw_seed_only = False
-            if store_name == "Randewoo" and vol_float < 15.0:
-                if "randewoo.ru/product/" in clean_url:
-                    is_rw_seed_only = True
-                else:
-                    reject_stats["randewoo_decant"] += 1
-                    continue
             vol_str = format_vol(vol_float) if not is_rw_seed_only else "__seed__"
             if not vol_str:
                 reject_stats["invalid_vol"] += 1
@@ -1686,8 +1685,8 @@ def sync_store_offers_to_supabase(
     print(f"💾 [{store_name}] Сохраняем в Supabase: найдено в наличии у {len(offers_by_perfume)} ароматов из {len(checked_perfume_ids)}...")
 
     # 1. Удаляем старые цены ЭТОГО магазина для проверяемых ароматов пачками по 150 ID
-    for i in range(0, len(checked_perfume_ids), 150):
-        chunk_ids = checked_perfume_ids[i : i + 150]
+    for i in range(0, len(checked_perfume_ids), 50):
+        chunk_ids = checked_perfume_ids[i : i + 50]
         safe_db(
             supabase.table("perfume_prices")
             .delete()
@@ -1757,7 +1756,7 @@ def main():
         total_shards = 1
     shard_txt = f" шард {shard_idx + 1}/{total_shards}" if total_shards > 1 else ""
     scope_txt = f" [{only_store}{shard_txt}]" if (only_store or shard_txt) else ""
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v2.2{scope_txt}{' (тест: ' + search_q + ')' if search_q else ''}...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v2.3{scope_txt}{' (тест: ' + search_q + ')' if search_q else ''}...")
 
     perfumes = fetch_all_perfumes_from_db(search_query=search_q)
     if not perfumes:
