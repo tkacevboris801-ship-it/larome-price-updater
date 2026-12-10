@@ -938,10 +938,13 @@ def match_offer_to_perfumes(offer: dict, brand_index: dict[str, list[dict]]) -> 
             if not cand_conc or cand_conc != p["target_conc"]:
                 continue
         else:
-            # Если у этого базового аромата в БД есть отдельные фланкеры с явной концентрацией (например, EDP / Parfum / Extrait / Cologne),
-            # не отдаём их цены базовой версии; но если фланкер уникальный (как Sauvage Elixir), его духи/EDP проходят!
-            if cand_conc and cand_conc in p["sibling_concs"]:
-                continue
+            # Если у базового аромата в БД есть настоящая линейка концентраций (например, EDP + Parfum/Extrait/EDT/Cologne как у Sauvage),
+            # не отдаём их цены базовой версии. Но если единственный "сосед" — просто дубль с припиской Eau de Parfum
+            # (например, "Noir de Noir" и "Noir de Noir Eau de Parfum"), базовую карточку НЕ блокируем!
+            sibs = p["sibling_concs"]
+            if cand_conc and cand_conc in sibs:
+                if not (cand_conc == "edp" and sibs == {"edp"}):
+                    continue
 
         matched_ids.append(p["id"])
 
@@ -1690,7 +1693,7 @@ def main():
     search_q = " ".join(args.query).strip()
     only_store = (args.store or "").strip()
     scope_txt = f" [{only_store}]" if only_store else ""
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v1.9{scope_txt}{' (тест: ' + search_q + ')' if search_q else ''}...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v2.0{scope_txt}{' (тест: ' + search_q + ')' if search_q else ''}...")
 
     perfumes = fetch_all_perfumes_from_db(search_query=search_q)
     if not perfumes:
