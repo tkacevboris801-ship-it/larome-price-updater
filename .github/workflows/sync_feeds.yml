@@ -39,7 +39,8 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install requests
+          pip install --upgrade pip
+          pip install supabase requests
           if [ "${{ matrix.store }}" = "Randewoo" ]; then
             pip install playwright
             playwright install chromium
