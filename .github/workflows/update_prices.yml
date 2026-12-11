@@ -2,7 +2,7 @@ name: Auto Update Perfume Prices
 
 on:
   schedule:
-    # Автоматический ежедневный запуск в 07:00 UTC (10:00 по Москве) на 30 шардах — только Randewoo, Оренталь, Арома-Бутик и AllureParfum (30–40 минут)
+    # Автоматический ежедневный запуск в 04:35 UTC (07:35 по Москве) на 30 шардах — Оренталь, Discenter и AllureParfum (100% базы)
     - cron: '35 4 * * *'
   workflow_dispatch:
     inputs:
@@ -10,10 +10,6 @@ on:
         description: 'Быстрый тест 1 аромата за 30 сек (например: Noir de Noir). Оставь пустым для обновления всей базы!'
         required: false
         default: ''
-      batch_size:
-        description: 'Ароматов на 1 шард (30 x 450 = 13500 духов)'
-        required: false
-        default: '450'
 
 concurrency:
   group: sillage-auto-update-prices
@@ -78,7 +74,5 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           RU_PROXY: ${{ secrets.RU_PROXY }}
         run: |
-          BATCH="${{ github.event.inputs.batch_size || '450' }}"
-          OFFSET=$(( ${{ matrix.shard }} * BATCH ))
-          echo "🚀 Запуск шарда #${{ matrix.shard }}: offset=$OFFSET, batch=$BATCH"
-          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python update_prices.py --offset "$OFFSET" --batch "$BATCH" --workers 4
+          echo "🚀 Запуск равномерного шарда #${{ matrix.shard }}/30 (100% покрытие базы)"
+          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python update_prices.py --shard "${{ matrix.shard }}" --total-shards 30 --workers 2
