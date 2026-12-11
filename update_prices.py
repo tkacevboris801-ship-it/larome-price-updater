@@ -121,21 +121,30 @@ STATUS_NOT_FOUND = "NOT_FOUND"
 STATUS_BLOCKED = "BLOCKED"
 
 # Умная защита от потери времени на облачных серверах:
-# Если магазин выдал 6 подряд блокировок антибота (STATUS_BLOCKED), ставим его на паузу на 20 минут,
-# чтобы поток не тратил по 25 секунд впустую на каждом парфюме и успевал пройти всю базу за 1–1.5 часа!
+# Если магазин выдал 12 подряд блокировок/таймаутов (STATUS_BLOCKED), ставим его на паузу на 5 минут (300 сек),
+# а после паузы сбрасываем счётчик, чтобы временный лаг сайта не отключал магазин на весь шард!
 STORE_BLOCK_STREAK: dict[str, int] = {"randewoo": 0, "goldapple": 0, "rivegauche": 0, "letoile": 0, "discenter": 0, "orental": 0, "allureparfum": 0}
 STORE_COOLDOWN_UNTIL: dict[str, float] = {"randewoo": 0.0, "goldapple": 0.0, "rivegauche": 0.0, "letoile": 0.0, "discenter": 0.0, "orental": 0.0, "allureparfum": 0.0}
+ALLURE_SEMAPHORE: asyncio.Semaphore | None = None
 
 
 def is_store_on_cooldown(store_code: str) -> bool:
-    return time.time() < STORE_COOLDOWN_UNTIL.get(store_code, 0.0)
+    until = STORE_COOLDOWN_UNTIL.get(store_code, 0.0)
+    if until > 0.0:
+        if time.time() < until:
+            return True
+        # Пауза закончилась — даём магазину новый шанс
+        STORE_COOLDOWN_UNTIL[store_code] = 0.0
+        STORE_BLOCK_STREAK[store_code] = 0
+    return False
 
 
 def record_store_status(store_code: str, status: str):
     if status == STATUS_BLOCKED:
         STORE_BLOCK_STREAK[store_code] = STORE_BLOCK_STREAK.get(store_code, 0) + 1
-        if STORE_BLOCK_STREAK[store_code] >= 6:
-            STORE_COOLDOWN_UNTIL[store_code] = time.time() + 1200.0
+        if STORE_BLOCK_STREAK[store_code] >= 12:
+            STORE_COOLDOWN_UNTIL[store_code] = time.time() + 300.0
+            STORE_BLOCK_STREAK[store_code] = 0
     elif status in (STATUS_FOUND, STATUS_NOT_FOUND):
         STORE_BLOCK_STREAK[store_code] = 0
         STORE_COOLDOWN_UNTIL[store_code] = 0.0
@@ -3170,7 +3179,7 @@ async def parse_aromabutik_or_orental(
             st_code = 0
             try:
                 if page.url.split("?")[0] != product_url.split("?")[0]:
-                    resp = await goto_and_pass_js_challenge(page, product_url, timeout_ms=14000)
+                    resp = await goto_and_pass_js_challenge(page, product_url, timeout_ms=(20000 if store_key == "allureparfum" else 14000))
                     st_code = resp.status if resp else 0
                     if st_code in (404, 410):
                         saw_valid_store_page = True
@@ -3943,6 +3952,16 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
                         ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_discenter(
                             brand, title, None, target_conc=target_conc
                         )
+                elif st_key == "allureparfum" and ALLURE_SEMAPHORE is not None:
+                    async with ALLURE_SEMAPHORE:
+                        ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_aromabutik_or_orental(
+                            page, ext_st, brand, title, known_urls.get(st_title), target_conc=target_conc
+                        )
+                        if ext_status == STATUS_NOT_FOUND and known_urls.get(st_title):
+                            ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_aromabutik_or_orental(
+                                page, ext_st, brand, title, None, target_conc=target_conc
+                            )
+                        await asyncio.sleep(random.uniform(0.5, 1.0))
                 else:
                     ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_aromabutik_or_orental(
                         page, ext_st, brand, title, known_urls.get(st_title), target_conc=target_conc
@@ -4307,7 +4326,7 @@ def _call_ru_relay_sync(relay_url: str, token: str, target_url: str, method: str
         headers={"Content-Type": "application/json; charset=utf-8"},
     )
     ssl_ctx = ssl.create_default_context()
-    with urllib.request.urlopen(req, timeout=18, context=ssl_ctx) as resp:
+    with urllib.request.urlopen(req, timeout=22, context=ssl_ctx) as resp:
         return json.loads(resp.read().decode("utf-8", errors="ignore"))
 
 
@@ -4494,6 +4513,8 @@ async def main():
     parser.add_argument("--workers", type=int, default=CONCURRENT_WORKERS, help="Количество потоков (по умолчанию 3)")
     parser.add_argument("--batch", type=int, default=0, help="Сколько духов проверить за один запуск (0 = все)")
     parser.add_argument("--offset", type=int, default=0, help="С какого индекса в БД начать проверку")
+    parser.add_argument("--shard", type=int, default=-1, help="Индекс шарда (0..total-shards-1) для 100%% покрытия всей БД")
+    parser.add_argument("--total-shards", type=int, default=0, help="Общее число шардов (при > 0 используется равномерное деление всей БД)")
     parser.add_argument("--headless", action="store_true", help="Скрыть окно браузера за экран (фоновый режим)")
     parser.add_argument("--low-cpu", action="store_true", help="Режим 1 потока и низкого приоритета CPU для слабых ПК")
     parser.add_argument("--proxy", type=str, default="", help="Российский прокси (например ip:port:login:pass или из переменной RU_PROXY)")
@@ -4525,7 +4546,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v75.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v76.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
@@ -4556,16 +4577,24 @@ async def main():
 
         print(f"🎯 Найдено в БД по запросу «{search_filter}»: {len(perfumes)} шт.\n")
     else:
-        if args.offset == 0:
+        is_primary_shard = (args.shard == 0) if args.total_shards > 0 else (args.offset == 0)
+        if is_primary_shard:
             cleanup_duplicate_perfumes_in_db()
             cleanup_corrupted_db_data()
         else:
-            # Даём Потоку #0 фору 20 секунд, чтобы он успел удалить дубликаты ДО того, как остальные потоки загрузят список ID
-            await asyncio.sleep(20)
-        print(f"📦 Загружаем список ароматов из базы (offset={args.offset}, batch={args.batch or 'все'})...")
-        perfumes = fetch_all_perfumes_from_db(start_offset=args.offset, max_batch=args.batch)
-        perfumes.sort(key=lambda item: (str(item.get("brand") or "").lower(), str(item.get("title") or "").lower()))
-        print(f"📦 Всего ароматов в базе для проверки: {len(perfumes)}\n")
+            # Даём Шарду #0 фору 20 секунд + небольшой разброс старта, чтобы не бить одновременно в сайты
+            await asyncio.sleep(20 + random.uniform(0.0, 12.0))
+        if args.total_shards > 0 and args.shard >= 0:
+            print(f"📦 Загружаем всю базу для равномерного шарда #{args.shard}/{args.total_shards}...")
+            all_perfumes = fetch_all_perfumes_from_db(start_offset=0, max_batch=0)
+            all_perfumes.sort(key=lambda item: (str(item.get("brand") or "").lower(), str(item.get("title") or "").lower(), str(item.get("id") or "")))
+            perfumes = all_perfumes[args.shard::args.total_shards]
+            print(f"📦 Вся база: {len(all_perfumes)} шт. -> этому шарду (#{args.shard}) назначено: {len(perfumes)} шт.\n")
+        else:
+            print(f"📦 Загружаем список ароматов из базы (offset={args.offset}, batch={args.batch or 'все'})...")
+            perfumes = fetch_all_perfumes_from_db(start_offset=args.offset, max_batch=args.batch)
+            perfumes.sort(key=lambda item: (str(item.get("brand") or "").lower(), str(item.get("title") or "").lower()))
+            print(f"📦 Всего ароматов в базе для проверки: {len(perfumes)}\n")
 
     if not perfumes:
         print("⚠️ Ароматы не найдены.")
@@ -4575,7 +4604,10 @@ async def main():
     for idx, p in enumerate(perfumes, start=1):
         queue.put_nowait((idx, p))
 
-    profile_dir = os.path.join(os.getcwd(), f"pw_profile_v28_{args.offset}")
+    global ALLURE_SEMAPHORE
+    ALLURE_SEMAPHORE = asyncio.Semaphore(1)
+    shard_tag = f"shard_{args.shard}" if (args.total_shards > 0 and args.shard >= 0) else str(args.offset)
+    profile_dir = os.path.join(os.getcwd(), f"pw_profile_v28_{shard_tag}")
 
     async with async_playwright() as p:
         win_pos = "--window-position=-32000,-32000" if args.headless else "--window-position=60,60"
