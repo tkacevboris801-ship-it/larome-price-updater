@@ -1,11 +1,6 @@
 name: Sillage Official XML Feeds Sync (GoldApple, RiveGauche, Letual, Randewoo)
 
 on:
-  schedule:
-    # Автоматический ежедневный запуск в 03:25 UTC (06:25 МСК — перед update_prices в 07:35 МСК)
-    # Золотое Яблоко + Рив Гош + 3 мягких шарда Л'Этуаль + 15 быстрых 4-вкладочных шардов Randewoo
-    # -> 100% базы с живыми объёмами и точными ценами за 10–15 минут!
-    - cron: '25 3 * * *'
   workflow_dispatch:
     inputs:
       search_query:
