@@ -1,9 +1,6 @@
 name: Auto Update Perfume Prices
 
 on:
-  schedule:
-    # Автоматический ежедневный запуск в 04:35 UTC (07:35 по Москве) на 30 шардах — Оренталь, Discenter и AllureParfum (100% базы)
-    - cron: '35 4 * * *'
   workflow_dispatch:
     inputs:
       search_query:
