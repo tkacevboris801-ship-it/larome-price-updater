@@ -703,6 +703,12 @@ def iter_xml_feed_offers(xml_path: str, store_name: str, debug_query: str = ""):
                 else:
                     reject_stats["randewoo_decant"] += 1
                     continue
+            elif store_name == "Рив Гош" and (not vol_float or vol_float < 10.0):
+                if offer_id or "rivegauche.ru/product/" in clean_url:
+                    is_rw_seed_only = True
+                else:
+                    reject_stats["no_volume"] += 1
+                    continue
             elif not vol_float or vol_float < 10.0:
                 reject_stats["no_volume"] += 1
                 if len(sample_rejected) < 3 and cat_id in perfume_cat_ids:
@@ -1756,7 +1762,7 @@ def main():
         total_shards = 1
     shard_txt = f" шард {shard_idx + 1}/{total_shards}" if total_shards > 1 else ""
     scope_txt = f" [{only_store}{shard_txt}]" if (only_store or shard_txt) else ""
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v2.3{scope_txt}{' (тест: ' + search_q + ')' if search_q else ''}...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v2.4{scope_txt}{' (тест: ' + search_q + ')' if search_q else ''}...")
 
     perfumes = fetch_all_perfumes_from_db(search_query=search_q)
     if not perfumes:
