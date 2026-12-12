@@ -1145,7 +1145,7 @@ def import_clean_perfumes(
                         raw_title = title_el.get_text(" ", strip=True)
                         title = clean_product_title(brand, raw_title)
 
-                        if not brand or not title or len(title) < 2:
+                        if not brand or not title or len(title) < 2 or title.strip().lower() in ("нет в наличии", "скоро в продаже", "товар закончился", "под заказ", "нет в продаже"):
                             continue
 
                         norm_key = normalize_dedup_key(brand, title)
@@ -1245,7 +1245,7 @@ def import_clean_perfumes(
                         brand = brand_el.get_text(" ", strip=True)
                         raw_title = title_el.get_text(" ", strip=True)
                         title = clean_product_title(brand, raw_title)
-                        if not brand or not title or len(title) < 2:
+                        if not brand or not title or len(title) < 2 or title.strip().lower() in ("нет в наличии", "скоро в продаже", "товар закончился", "под заказ", "нет в продаже"):
                             continue
 
                         norm_key = normalize_dedup_key(brand, title)
