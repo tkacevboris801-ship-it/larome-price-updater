@@ -126,6 +126,10 @@ STATUS_BLOCKED = "BLOCKED"
 STORE_BLOCK_STREAK: dict[str, int] = {"randewoo": 0, "goldapple": 0, "rivegauche": 0, "letoile": 0, "discenter": 0, "orental": 0, "allureparfum": 0}
 STORE_COOLDOWN_UNTIL: dict[str, float] = {"randewoo": 0.0, "goldapple": 0.0, "rivegauche": 0.0, "letoile": 0.0, "discenter": 0.0, "orental": 0.0, "allureparfum": 0.0}
 ALLURE_SEMAPHORE: asyncio.Semaphore | None = None
+ALLURE_SITEMAP_READY: bool = False
+ALLURE_SITEMAP_URLS: set[str] = set()
+ALLURE_SITEMAP_BY_BRAND: dict[str, list[str]] = {}
+SHARD_PRICES_CACHE: dict[str, list[dict]] = {}
 
 
 def is_store_on_cooldown(store_code: str) -> bool:
@@ -142,8 +146,10 @@ def is_store_on_cooldown(store_code: str) -> bool:
 def record_store_status(store_code: str, status: str):
     if status == STATUS_BLOCKED:
         STORE_BLOCK_STREAK[store_code] = STORE_BLOCK_STREAK.get(store_code, 0) + 1
-        if STORE_BLOCK_STREAK[store_code] >= 12:
-            STORE_COOLDOWN_UNTIL[store_code] = time.time() + 300.0
+        limit = 6 if store_code == "allureparfum" else 12
+        pause_sec = 180.0 if store_code == "allureparfum" else 300.0
+        if STORE_BLOCK_STREAK[store_code] >= limit:
+            STORE_COOLDOWN_UNTIL[store_code] = time.time() + pause_sec
             STORE_BLOCK_STREAK[store_code] = 0
     elif status in (STATUS_FOUND, STATUS_NOT_FOUND):
         STORE_BLOCK_STREAK[store_code] = 0
@@ -2030,13 +2036,120 @@ def _is_new_store_page_match(brand: str, title: str, h1_text: str, page_title: s
     return is_strict_match(clean_h1, brand, title, url_slug_only, check_flankers=True, target_conc=None)
 
 
+def _fetch_allure_xml_via_relay(xml_url: str) -> str:
+    import base64 as _b64
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/xml,text/xml,*/*;q=0.8",
+        "Accept-Language": "ru-RU,ru;q=0.9",
+    }
+    if ACTIVE_RU_RELAY_URL:
+        res = _call_ru_relay_sync(ACTIVE_RU_RELAY_URL, ACTIVE_RU_RELAY_TOKEN, xml_url, "GET", headers, None)
+        if int(res.get("status") or 0) == 200:
+            raw = _b64.b64decode(res.get("body_b64") or "")
+            return raw.decode("utf-8", errors="ignore")
+        return ""
+    code, _, html = _fetch_html_via_http_proxy(xml_url, ACTIVE_PROXY_CFG, 20.0)
+    return html if code == 200 else ""
+
+
+def _index_allure_sitemap_urls(xml_text: str):
+    if not xml_text:
+        return
+    for loc in re.findall(r"<loc>\s*(https?://[^<\s]+)\s*</loc>", xml_text, flags=re.I):
+        clean_u = loc.split("?", 1)[0].strip()
+        low_u = clean_u.lower()
+        if "allureparfum.ru/katalog/" not in low_u or not low_u.endswith(".html"):
+            continue
+        ALLURE_SITEMAP_URLS.add(clean_u)
+        parts = [seg for seg in low_u.split("/katalog/", 1)[1].split("/") if seg]
+        # Ожидаем структуру: <category>/<brand-slug>/<product-slug>.html
+        if len(parts) >= 3:
+            b_slug = parts[-2]
+            ALLURE_SITEMAP_BY_BRAND.setdefault(b_slug, []).append(clean_u)
+
+
+def load_allureparfum_sitemap_index() -> int:
+    """
+    Один раз при старте шарда скачивает официальный sitemap.xml сайта allureparfum.ru.
+    Позволяет мгновенно отсекать ароматы, которых нет в магазине (0 лишних HTTP-запросов),
+    и открывать сразу 1 точный URL вместо перебора 4 штук вслепую.
+    При любой ошибке мягко оставляет ALLURE_SITEMAP_READY = False (работает запасной режим).
+    """
+    global ALLURE_SITEMAP_READY
+    ALLURE_SITEMAP_READY = False
+    ALLURE_SITEMAP_URLS.clear()
+    ALLURE_SITEMAP_BY_BRAND.clear()
+    try:
+        root_xml = _fetch_allure_xml_via_relay("https://allureparfum.ru/sitemap.xml")
+        if not root_xml:
+            return 0
+        if "<sitemapindex" in root_xml.lower():
+            child_sitemaps = re.findall(r"<loc>\s*(https?://[^<\s]+\.xml[^<\s]*)\s*</loc>", root_xml, flags=re.I)
+            # Приоритет отдаём картам каталога/товаров
+            child_sitemaps.sort(key=lambda u: (0 if any(k in u.lower() for k in ("iblock", "katalog", "catalog", "product", "goods")) else 1, u))
+            for sm_u in child_sitemaps[:12]:
+                try:
+                    sub_xml = _fetch_allure_xml_via_relay(sm_u)
+                    _index_allure_sitemap_urls(sub_xml)
+                    time.sleep(0.35)
+                except Exception:
+                    continue
+        else:
+            _index_allure_sitemap_urls(root_xml)
+        if len(ALLURE_SITEMAP_URLS) >= 500:
+            ALLURE_SITEMAP_READY = True
+        return len(ALLURE_SITEMAP_URLS)
+    except Exception:
+        return 0
+
+
+def lookup_allureparfum_sitemap_urls(brand: str, title: str, direct_urls: list[str]) -> list[tuple[str, str]]:
+    """Быстрый поиск точной карточки AllureParfum в предзагруженном sitemap.xml."""
+    matched: list[tuple[str, str]] = []
+    # 1. Точное попадание по предсказуемым URL
+    for du in direct_urls:
+        if du in ALLURE_SITEMAP_URLS:
+            matched.append((du, f"{brand} {title}"))
+    if matched:
+        return matched[:2]
+    # 2. Поиск по слагу бренда в индексе sitemap
+    b_slugs = set()
+    for du in direct_urls:
+        low_u = du.lower()
+        if "/katalog/" in low_u:
+            parts = [seg for seg in low_u.split("/katalog/", 1)[1].split("/") if seg]
+            if len(parts) >= 3:
+                b_slugs.add(parts[-2])
+    b_norm_slug = re.sub(r"[^a-z0-9]+", "-", strip_accents(brand).lower()).strip("-")
+    if b_norm_slug:
+        b_slugs.add(b_norm_slug)
+    cand_pool: list[str] = []
+    for bs in b_slugs:
+        cand_pool.extend(ALLURE_SITEMAP_BY_BRAND.get(bs) or [])
+    for u in cand_pool:
+        slug_part = u.rsplit("/", 1)[-1].replace(".html", "")
+        slug_words = slug_part.replace("-", " ")
+        if is_strict_match(f"{brand} {slug_words}", brand, title, slug_part, check_flankers=True, target_conc=None):
+            if all(u != ex_u for ex_u, _ in matched):
+                matched.append((u, f"{brand} {slug_words}"))
+                if len(matched) >= 2:
+                    break
+    return matched
+
+
 async def _collect_new_store_candidate_urls(page, store_cfg: dict, brand: str, title: str) -> list[tuple[str, str]]:
     store_key = store_cfg.get("key") or ""
     base_domain = store_cfg["base"]
     candidate_urls: list[tuple[str, str]] = []
 
+    # 0. Для AllureParfum: если загружен официальный sitemap.xml, идём ТОЛЬКО по реально существующим URL (0 лишних 404/403!)
+    direct_urls = build_direct_store_product_urls(store_key, base_domain, brand, title)
+    if store_key == "allureparfum" and ALLURE_SITEMAP_READY:
+        return lookup_allureparfum_sitemap_urls(brand, title, direct_urls)
+
     # 1. Прямые предсказуемые URL карточки (мгновенное попадание в карточку за 1 шаг без лишних переходов!)
-    for direct_u in build_direct_store_product_urls(store_key, base_domain, brand, title):
+    for direct_u in direct_urls:
         if all(direct_u != u for u, _ in candidate_urls):
             candidate_urls.append((direct_u, f"{brand} {title}"))
 
@@ -3187,6 +3300,8 @@ async def parse_aromabutik_or_orental(
                     if st_code in (403, 407, 429, 500, 502, 520, 521, 522, 523):
                         print(f"    🛡️ [{store_name}] HTTP {st_code} на {product_url}")
                         saw_antibot_challenge = True
+                        if st_code in (403, 429):
+                            break
                         continue
                     await page.wait_for_timeout(900)
             except Exception as nav_err:
@@ -3843,28 +3958,39 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
         encoded_plus = quote_plus(clean_query)
         encoded_pct = quote(clean_query)
 
-        existing_offers_res = safe_db(
-            supabase.table("perfume_prices")
-            .select("store_name, store_url, volume")
-            .eq("perfume_id", perfume_id)
-        )
+        cached_rows = SHARD_PRICES_CACHE.get(str(perfume_id))
+        if cached_rows is None:
+            existing_offers_res = safe_db(
+                supabase.table("perfume_prices")
+                .select("store_name, store_url, volume, price")
+                .eq("perfume_id", perfume_id)
+            )
+            cached_rows = (existing_offers_res.data if existing_offers_res and hasattr(existing_offers_res, "data") else []) or []
+
         known_urls = {}
-        if existing_offers_res and existing_offers_res.data:
-            for row in existing_offers_res.data:
-                if row.get("volume") == "REVIEW":
-                    continue
-                s_name = (row.get("store_name") or "").strip()
-                s_url = (row.get("store_url") or "").strip()
-                if s_name and s_url.startswith("http"):
-                    if is_strict_match(brand, brand, title, s_url, check_flankers=True, target_conc=target_conc):
-                        known_urls[s_name] = s_url
-                    else:
-                        safe_db(
-                            supabase.table("perfume_prices")
-                            .delete()
-                            .eq("perfume_id", perfume_id)
-                            .eq("store_name", s_name)
-                        )
+        existing_store_names: set[str] = set()
+        bad_url_stores: set[str] = set()
+        for row in cached_rows:
+            if row.get("volume") == "REVIEW":
+                continue
+            s_name = (row.get("store_name") or "").strip()
+            if s_name:
+                existing_store_names.add(s_name)
+            s_url = (row.get("store_url") or "").strip()
+            if s_name and s_url.startswith("http"):
+                if is_strict_match(brand, brand, title, s_url, check_flankers=True, target_conc=target_conc):
+                    known_urls[s_name] = s_url
+                else:
+                    bad_url_stores.add(s_name)
+        if bad_url_stores:
+            safe_db(
+                supabase.table("perfume_prices")
+                .delete()
+                .eq("perfume_id", perfume_id)
+                .in_("store_name", list(bad_url_stores))
+                .neq("volume", "REVIEW")
+            )
+            existing_store_names -= bad_url_stores
 
         found_offers = []
         confirmed_not_found_stores = []
@@ -3961,7 +4087,8 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
                             ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_aromabutik_or_orental(
                                 page, ext_st, brand, title, None, target_conc=target_conc
                             )
-                        await asyncio.sleep(random.uniform(0.5, 1.0))
+                        if ext_status != STATUS_NOT_FOUND or not ALLURE_SITEMAP_READY:
+                            await asyncio.sleep(random.uniform(1.0, 1.8))
                 else:
                     ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_aromabutik_or_orental(
                         page, ext_st, brand, title, known_urls.get(st_title), target_conc=target_conc
@@ -4085,16 +4212,16 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
                 all_scraped_reviews.extend(l_reviews)
 
 
-        # 5. Запись цен в БД
-        # Очищаем в БД ТОЛЬКО те магазины, которые вернули новые цены (found_offers) или явно подтвердили отсутствие товара (confirmed_not_found_stores)!
-        # Если магазин временно словил таймаут/антибот (blocked_stores), его существующие цены в БД СОХРАНЯЮТСЯ и никогда не стираются!
-        stores_to_clean = list({off["store_name"] for off in found_offers} | set(confirmed_not_found_stores) | {"Арома-Бутик"})
-        for st_name in stores_to_clean:
+        # 5. Экономная запись цен в БД (минус 90% запросов и логов Supabase!)
+        # Очищаем в БД ТОЛЬКО те магазины, которые вернули новые цены или подтвердили отсутствие товара И реально были в БД!
+        stores_to_clean_set = {off["store_name"] for off in found_offers} | set(confirmed_not_found_stores) | {"Арома-Бутик"}
+        actually_existing_to_clean = [s for s in stores_to_clean_set if s in existing_store_names]
+        if actually_existing_to_clean:
             safe_db(
                 supabase.table("perfume_prices")
                 .delete()
                 .eq("perfume_id", perfume_id)
-                .eq("store_name", st_name)
+                .in_("store_name", actually_existing_to_clean)
                 .neq("volume", "REVIEW")
             )
 
@@ -4116,37 +4243,51 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
             save_scraped_reviews_to_db(perfume_id, all_scraped_reviews)
 
         update_payload = {}
-        # ЗАЩИТА ПИРАМИДЫ НОТ: если у парфюма уже заполнены ноты (например, с Fragrantica),
-        # магазины НЕ перезаписывают существующую пирамиду, а заполняют её только если она была пустой!
-        has_existing_pyramid = bool(
-            (perfume.get("top_notes") and len(perfume.get("top_notes")) > 0)
-            or (perfume.get("heart_notes") and len(perfume.get("heart_notes")) > 0)
-            or (perfume.get("base_notes") and len(perfume.get("base_notes")) > 0)
-        )
-        if best_pyramid and not has_existing_pyramid:
-            if best_pyramid.get("top_notes"):
-                update_payload["top_notes"] = best_pyramid["top_notes"]
-            if best_pyramid.get("heart_notes"):
-                update_payload["heart_notes"] = best_pyramid["heart_notes"]
-            if best_pyramid.get("base_notes"):
-                update_payload["base_notes"] = best_pyramid["base_notes"]
+        # ЗАЩИТА ПИРАМИДЫ НОТ: проверяем существующие ноты точечно ТОЛЬКО если магазин реально нашёл пирамиду
+        if best_pyramid:
+            has_existing_pyramid = bool(
+                (perfume.get("top_notes") and len(perfume.get("top_notes")) > 0)
+                or (perfume.get("heart_notes") and len(perfume.get("heart_notes")) > 0)
+                or (perfume.get("base_notes") and len(perfume.get("base_notes")) > 0)
+            )
+            if not has_existing_pyramid and "top_notes" not in perfume:
+                n_res = safe_db(
+                    supabase.table("perfumes")
+                    .select("top_notes, heart_notes, base_notes")
+                    .eq("id", perfume_id)
+                    .limit(1)
+                )
+                n_row = (n_res.data[0] if n_res and getattr(n_res, "data", None) else {}) or {}
+                has_existing_pyramid = bool(
+                    (n_row.get("top_notes") and len(n_row.get("top_notes")) > 0)
+                    or (n_row.get("heart_notes") and len(n_row.get("heart_notes")) > 0)
+                    or (n_row.get("base_notes") and len(n_row.get("base_notes")) > 0)
+                )
+            if not has_existing_pyramid:
+                if best_pyramid.get("top_notes"):
+                    update_payload["top_notes"] = best_pyramid["top_notes"]
+                if best_pyramid.get("heart_notes"):
+                    update_payload["heart_notes"] = best_pyramid["heart_notes"]
+                if best_pyramid.get("base_notes"):
+                    update_payload["base_notes"] = best_pyramid["base_notes"]
 
-        # Всегда выставляем в perfumes.price реальную минимальную цену из оставшихся в perfume_prices предложений
-        # (даже если часть магазинов была под антиботом, а единственный магазин с товаром теперь «Нет в наличии» -> ставим 0!)
-        rem_res = safe_db(
-            supabase.table("perfume_prices")
-            .select("price")
-            .eq("perfume_id", perfume_id)
-            .neq("volume", "REVIEW")
-            .gt("price", 0)
-        )
-        rem_prices = [int(r["price"]) for r in ((rem_res.data if rem_res and hasattr(rem_res, "data") else []) or []) if int(r.get("price") or 0) > 0]
-        if rem_prices:
-            update_payload["price"] = min(rem_prices)
-        elif found_offers:
-            update_payload["price"] = min(o["price"] for o in found_offers)
-        else:
-            update_payload["price"] = 0
+        # Считаем реальную минимальную цену прямо в памяти (из оставшихся кешированных магазинов + свежих found_offers)
+        rem_prices = [
+            int(r.get("price") or 0)
+            for r in cached_rows
+            if r.get("volume") != "REVIEW"
+            and (r.get("store_name") or "").strip() not in stores_to_clean_set
+            and (r.get("store_name") or "").strip() not in bad_url_stores
+            and int(r.get("price") or 0) > 0
+        ]
+        for off in found_offers:
+            p_val = int(off.get("price") or 0)
+            if p_val > 0:
+                rem_prices.append(p_val)
+        new_min_price = min(rem_prices) if rem_prices else 0
+        old_price = int(perfume.get("price") or 0)
+        if new_min_price != old_price:
+            update_payload["price"] = new_min_price
 
         if update_payload:
             safe_db(supabase.table("perfumes").update(update_payload).eq("id", perfume_id))
@@ -4486,11 +4627,11 @@ def _fetch_html_via_http_proxy(url: str, proxy_cfg: dict | None = None, timeout_
 def fetch_all_perfumes_from_db(start_offset: int = 0, max_batch: int = 0) -> list[dict]:
     perfumes = []
     offset = start_offset
-    step = 500
+    step = 1000
     while True:
         res = safe_db(
             supabase.table("perfumes")
-            .select("id, title, brand, top_notes, heart_notes, base_notes")
+            .select("id, title, brand, price")
             .order("id")
             .range(offset, offset + step - 1)
         )
@@ -4505,6 +4646,30 @@ def fetch_all_perfumes_from_db(start_offset: int = 0, max_batch: int = 0) -> lis
             break
         offset += step
     return perfumes
+
+
+def preload_shard_prices(perfumes_list: list[dict]) -> int:
+    """Пакетно (по 100 ID) предзагружает текущие цены только для ароматов ЭТОГО шарда — экономит 95% запросов к Supabase!"""
+    SHARD_PRICES_CACHE.clear()
+    pids = [str(p["id"]) for p in perfumes_list if p.get("id")]
+    for pid in pids:
+        SHARD_PRICES_CACHE[pid] = []
+    total_rows = 0
+    for i in range(0, len(pids), 100):
+        chunk = pids[i : i + 100]
+        res = safe_db(
+            supabase.table("perfume_prices")
+            .select("perfume_id, store_name, store_url, volume, price")
+            .in_("perfume_id", chunk)
+            .neq("volume", "REVIEW")
+        )
+        rows = (res.data if res and hasattr(res, "data") else []) or []
+        total_rows += len(rows)
+        for r in rows:
+            pid = str(r.get("perfume_id") or "")
+            if pid in SHARD_PRICES_CACHE:
+                SHARD_PRICES_CACHE[pid].append(r)
+    return total_rows
 
 
 async def main():
@@ -4546,15 +4711,15 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v76.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v78.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
         print(f"⚡ Умный поиск «{search_filter}» в базе данных...")
         query_words = normalize_text(search_filter).split()
         longest_word = max(query_words, key=len) if query_words else search_filter
-        res_t = safe_db(supabase.table("perfumes").select("id, title, brand, top_notes, heart_notes, base_notes").ilike("title", f"%{longest_word}%"))
-        res_b = safe_db(supabase.table("perfumes").select("id, title, brand, top_notes, heart_notes, base_notes").ilike("brand", f"%{longest_word}%"))
+        res_t = safe_db(supabase.table("perfumes").select("id, title, brand, price, top_notes, heart_notes, base_notes").ilike("title", f"%{longest_word}%"))
+        res_b = safe_db(supabase.table("perfumes").select("id, title, brand, price, top_notes, heart_notes, base_notes").ilike("brand", f"%{longest_word}%"))
 
         candidates = []
         seen_ids = set()
@@ -4599,6 +4764,16 @@ async def main():
     if not perfumes:
         print("⚠️ Ароматы не найдены.")
         return
+
+    if not search_filter and len(perfumes) >= 10:
+        sm_cnt = await asyncio.to_thread(load_allureparfum_sitemap_index)
+        if ALLURE_SITEMAP_READY:
+            print(f"🗺️ AllureParfum sitemap.xml загружен: {sm_cnt} карточек (0 лишних запросов к несуществующим ароматам!)")
+        else:
+            print("⚠️ AllureParfum sitemap.xml не загрузился — работаем в стандартном режиме.")
+
+    cached_price_cnt = preload_shard_prices(perfumes)
+    print(f"💾 Предзагружено {cached_price_cnt} текущих цен шарда (пакетный режим экономии трафика Supabase)")
 
     queue = asyncio.Queue()
     for idx, p in enumerate(perfumes, start=1):
