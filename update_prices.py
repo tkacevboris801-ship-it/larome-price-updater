@@ -1862,10 +1862,12 @@ def build_direct_store_product_urls(store_key: str, base_domain: str, brand: str
         for section in ("men-woman", "woman", "man"):
             urls.append(f"{base_domain}/{section}/{b_slug}/{t_slug}/")
     elif store_key == "allureparfum":
-        urls.append(f"{base_domain}/katalog/zhenskaya-parfyumeriya/{b_slug}/{t_slug}.html")
-        urls.append(f"{base_domain}/katalog/muzhskaya-parfyumeriya/{b_slug}/{t_slug}.html")
         urls.append(f"{base_domain}/katalog/zhenskaya-parfyumeriya/{b_slug}/{b_slug}-{t_slug}.html")
         urls.append(f"{base_domain}/katalog/muzhskaya-parfyumeriya/{b_slug}/{b_slug}-{t_slug}.html")
+        urls.append(f"{base_domain}/katalog/zhenskaya-parfyumeriya/{b_slug}/{t_slug}.html")
+        urls.append(f"{base_domain}/katalog/muzhskaya-parfyumeriya/{b_slug}/{t_slug}.html")
+        urls.append(f"{base_domain}/katalog/uniseks-parfyumeriya/{b_slug}/{b_slug}-{t_slug}.html")
+        urls.append(f"{base_domain}/katalog/uniseks-parfyumeriya/{b_slug}/{t_slug}.html")
     return urls
 
 
@@ -3300,7 +3302,8 @@ async def parse_aromabutik_or_orental(
                     if st_code in (403, 407, 429, 500, 502, 520, 521, 522, 523):
                         print(f"    🛡️ [{store_name}] HTTP {st_code} на {product_url}")
                         saw_antibot_challenge = True
-                        if st_code in (403, 429):
+                        # На allureparfum.ru несуществующий URL часто отдаёт HTTP 403 вместо 404, поэтому при отсутствии sitemap пробуем остальные варианты URL
+                        if st_code == 429 or (st_code == 403 and (store_key != "allureparfum" or ALLURE_SITEMAP_READY)):
                             break
                         continue
                     await page.wait_for_timeout(900)
@@ -4711,7 +4714,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v78.0 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v78.1 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
