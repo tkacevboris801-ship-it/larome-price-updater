@@ -3256,6 +3256,41 @@ async def parse_aromabutik_or_orental(
         saw_antibot_challenge = False
         saw_valid_store_page = False
 
+        # Быстрый чистый HTTP GET через Yandex RU Relay для AllureParfum (без лишних заголовков Playwright -> 200 OK и в 10 раз быстрее!)
+        if store_key == "allureparfum" and ACTIVE_RU_RELAY_URL:
+            for product_url, _ in candidate_urls[:6]:
+                h_code, final_u, h_html = await asyncio.to_thread(_fetch_allure_page_via_relay_get, product_url, 20.0)
+                if h_code in (404, 410):
+                    saw_valid_store_page = True
+                    continue
+                if h_code == 200 and h_html and not h_html.startswith("__ERR__:"):
+                    soup_h = BeautifulSoup(h_html, "html.parser")
+                    h1_el = soup_h.find("h1")
+                    h1_t = h1_el.get_text(" ", strip=True) if h1_el else ""
+                    title_el = soup_h.find("title")
+                    doc_t = title_el.get_text(" ", strip=True) if title_el else ""
+                    low_h = f"{h1_t} {doc_t} {h_html[:800]}".lower()
+                    if any(w in low_h for w in ("403 error forbidden", "доступ к сайту", "ddos-guard", "проверка вашего", "access denied")):
+                        saw_antibot_challenge = True
+                        continue
+                    saw_valid_store_page = True
+                    if not _is_new_store_page_match(brand, title, h1_t, doc_t, final_u, target_conc=target_conc):
+                        continue
+                    base_u = final_u.split("?")[0]
+                    h_offers = extract_multi_row_store_offers_from_html(h_html, store_name, base_u)
+                    if h_offers:
+                        return STATUS_FOUND, h_offers, extract_pyramid_from_html(h_html), []
+                    print(f"    🔎 [{store_name}] HTTP 200 на {base_u} (H1='{h1_t[:45]}', htmlLen={len(h_html)}), флаконов не найдено.")
+                elif h_code in (401, 403, 407, 429, 500, 502, 503):
+                    print(f"    🛡️ [{store_name}] Relay HTTP {h_code} на {product_url}")
+                    saw_antibot_challenge = True
+                    if h_code == 429 or ALLURE_SITEMAP_READY:
+                        break
+                    continue
+            if saw_valid_store_page:
+                return STATUS_NOT_FOUND, [], None, []
+            return (STATUS_BLOCKED if saw_antibot_challenge else STATUS_NOT_FOUND), [], None, []
+
         # Быстрый чистый HTTP(S)-парсинг для Арома-Бутик (только если НЕ включен Yandex RU Relay):
         if store_key == "aromabutik" and not ACTIVE_RU_RELAY_URL:
             for product_url, _ in candidate_urls[:6]:
@@ -4488,6 +4523,44 @@ def _call_ru_relay_sync(relay_url: str, token: str, target_url: str, method: str
         return json.loads(resp.read().decode("utf-8", errors="ignore"))
 
 
+def _fetch_allure_page_via_relay_get(target_url: str, timeout_sec: float = 20.0) -> tuple[int, str, str]:
+    """
+    Делает точно такой же чистый GET-запрос на Yandex RU Relay (?token=...&url=...),
+    без лишних заголовков Playwright (из-за которых Битрикс/WAF на allureparfum.ru отдавал HTTP 403).
+    Возвращает (status_code, final_url, html_text).
+    """
+    import base64
+    import urllib.request
+    import urllib.parse
+    import ssl
+
+    if not ACTIVE_RU_RELAY_URL:
+        return 0, target_url, ""
+    qs = urllib.parse.urlencode({"token": ACTIVE_RU_RELAY_TOKEN, "url": target_url})
+    full_relay_u = f"{ACTIVE_RU_RELAY_URL}?{qs}"
+    req = urllib.request.Request(
+        full_relay_u,
+        method="GET",
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "application/json,text/html,*/*;q=0.8",
+        },
+    )
+    ssl_ctx = ssl.create_default_context()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec, context=ssl_ctx) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        st = int(data.get("status") or 0)
+        final_u = str(data.get("url") or target_url)
+        if data.get("body_b64"):
+            html = base64.b64decode(data["body_b64"]).decode("utf-8", errors="ignore")
+        else:
+            html = str(data.get("html") or "")
+        return st, final_u, html
+    except Exception as e:
+        return 0, target_url, f"__ERR__:{str(e)[:140]}" 
+
+
 async def attach_yandex_ru_relay_routes(context, relay_url: str, token: str):
     """
     Перехватывает запросы Chromium к aroma-butik.ru и прогоняет их через российскую Yandex Cloud Function
@@ -4728,7 +4801,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v78.2 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v78.3 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
