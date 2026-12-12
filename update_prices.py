@@ -3313,7 +3313,19 @@ async def parse_aromabutik_or_orental(
                 saw_antibot_challenge = True
                 continue
 
-            if store_key in ("aromabutik", "allureparfum"):
+            if store_key == "orental":
+                try:
+                    await page.wait_for_function(
+                        r"""() => {
+                            const txt = document.body ? (document.body.innerText || '') : '';
+                            return /\b\d{1,3}\s*мл\b/i.test(txt) && /(?:₽|руб|в корзину)/i.test(txt);
+                        }""",
+                        timeout=4500,
+                    )
+                    await page.wait_for_timeout(350)
+                except Exception:
+                    pass
+            elif store_key in ("aromabutik", "allureparfum"):
                 try:
                     await page.evaluate("window.scrollTo(0, 420)")
                     await page.wait_for_timeout(600)
@@ -3386,7 +3398,7 @@ async def parse_aromabutik_or_orental(
                         v_label = ro["volume"].lower().strip()
                         m_v = re.match(r"^(\d+(?:[.,]\d+)?)", v_label)
                         vf = float(m_v.group(1).replace(",", ".")) if m_v else 50.0
-                        if vf < 15.0 or ro["price"] < 2200 or (vf >= 30.0 and (ro["price"] / vf) < 25.0):
+                        if vf < 15.0 or ro["price"] < 1500 or (vf >= 30.0 and (ro["price"] < 2200 or (ro["price"] / vf) < 25.0)):
                             continue
                         if v_label not in allowed_ml_set:
                             continue
@@ -3397,6 +3409,8 @@ async def parse_aromabutik_or_orental(
                         if po["volume"] not in seen_or_v and po["volume"].lower().strip() in allowed_ml_set:
                             seen_or_v.add(po["volume"])
                             collected_offers.append(po)
+                if not collected_offers:
+                    collected_offers = await extract_live_dom_multi_row_offers(page, store_name, base_product_url)
             else:
                 # 1. Сначала запускаем живой DOM-парсер по видимым кнопкам «В корзину» / «Купить»
                 collected_offers = await extract_live_dom_multi_row_offers(
@@ -4714,7 +4728,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v78.1 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v78.2 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
