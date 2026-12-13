@@ -1,10 +1,6 @@
 name: Sillage Fragrantica Notes & Reviews Sync
 
 on:
-  schedule:
-    # Вт и Пт в 02:00 UTC (05:00 МСК) — сразу после импорта новых духов (03:00 МСК)
-    # и за 3+ часа до картинок нот (07:30 МСК) и фидов цен (08:00 МСК)
-    - cron: '0 2 * * 2,5'
   workflow_dispatch:
     inputs:
       search_query:
