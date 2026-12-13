@@ -1,21 +1,17 @@
 name: Sillage Fragrantica Notes & Reviews Sync
 
 on:
+  # Автозапуск по расписанию управляется через Yandex Cloud Timer (Вт и Пт в 04:00 МСК -> workflow_dispatch)
   workflow_dispatch:
     inputs:
       search_query:
         description: 'Быстрый тест 1 аромата за 30 сек (например: Tom Ford Noir de Noir). Оставь пустым для обновления базы!'
         required: false
         default: ''
-      force_all:
-        description: 'Переобновить ВСЕ ароматы заново (false = только те, у кого ещё нет 3-уровневой пирамиды)'
-        type: boolean
-        required: false
-        default: false
       batch_size:
-        description: 'Ароматов на 1 шард (25 x 550 = 13750 духов)'
+        description: 'Ароматов на 1 шард (25 x 600 = 15000 духов)'
         required: false
-        default: '550'
+        default: '600'
 
 concurrency:
   group: sillage-fragrantica-sync
@@ -37,15 +33,15 @@ jobs:
 
       - name: Install dependencies and Chromium
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft* /etc/apt/sources.list.d/*microsoft* || true
           pip install --upgrade pip
           pip install playwright beautifulsoup4 supabase
-          playwright install --with-deps chromium
+          playwright install --with-deps chromium || playwright install chromium
 
       - name: Run quick single perfume Fragrantica sync
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          RU_PROXY: ${{ secrets.RU_PROXY }}
         run: |
           echo "🎯 Быстрое обновление пирамиды и отзывов по запросу: ${{ github.event.inputs.search_query }}"
           xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python sync_fragrantica.py "${{ github.event.inputs.search_query }}" --workers 1
@@ -70,21 +66,17 @@ jobs:
 
       - name: Install dependencies and Chromium
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft* /etc/apt/sources.list.d/*microsoft* || true
           pip install --upgrade pip
           pip install playwright beautifulsoup4 supabase
-          playwright install --with-deps chromium
+          playwright install --with-deps chromium || playwright install chromium
 
       - name: Run Fragrantica sync shard ${{ matrix.shard }}
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          RU_PROXY: ${{ secrets.RU_PROXY }}
         run: |
-          BATCH="${{ github.event.inputs.batch_size || '550' }}"
+          BATCH="${{ github.event.inputs.batch_size || '600' }}"
           OFFSET=$(( ${{ matrix.shard }} * BATCH ))
-          EXTRA_FLAGS="--only-missing"
-          if [ "${{ github.event.inputs.force_all }}" = "true" ]; then
-            EXTRA_FLAGS=""
-          fi
-          echo "🌿 Запуск шарда #${{ matrix.shard }}: offset=$OFFSET, limit=$BATCH $EXTRA_FLAGS"
-          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python sync_fragrantica.py --offset "$OFFSET" --limit "$BATCH" --workers 4 $EXTRA_FLAGS
+          echo "🌿 Запуск шарда #${{ matrix.shard }}: offset=$OFFSET, limit=$BATCH"
+          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python sync_fragrantica.py --offset "$OFFSET" --limit "$BATCH" --workers 4
