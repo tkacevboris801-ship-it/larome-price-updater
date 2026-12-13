@@ -2039,18 +2039,9 @@ def _is_new_store_page_match(brand: str, title: str, h1_text: str, page_title: s
 
 
 def _fetch_allure_xml_via_relay(xml_url: str) -> str:
-    import base64 as _b64
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "application/xml,text/xml,*/*;q=0.8",
-        "Accept-Language": "ru-RU,ru;q=0.9",
-    }
     if ACTIVE_RU_RELAY_URL:
-        res = _call_ru_relay_sync(ACTIVE_RU_RELAY_URL, ACTIVE_RU_RELAY_TOKEN, xml_url, "GET", headers, None)
-        if int(res.get("status") or 0) == 200:
-            raw = _b64.b64decode(res.get("body_b64") or "")
-            return raw.decode("utf-8", errors="ignore")
-        return ""
+        st, _, html = _fetch_allure_page_via_relay_get(xml_url, timeout_sec=25.0)
+        return html if (st == 200 and html and not html.startswith("__ERR__:")) else ""
     code, _, html = _fetch_html_via_http_proxy(xml_url, ACTIVE_PROXY_CFG, 20.0)
     return html if code == 200 else ""
 
@@ -4801,7 +4792,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v78.3 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v78.4 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
