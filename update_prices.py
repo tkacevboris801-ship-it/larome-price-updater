@@ -2078,7 +2078,13 @@ def load_allureparfum_sitemap_index() -> int:
     ALLURE_SITEMAP_URLS.clear()
     ALLURE_SITEMAP_BY_BRAND.clear()
     try:
-        root_xml = _fetch_allure_xml_via_relay("https://allureparfum.ru/sitemap.xml")
+        root_xml = ""
+        for _sm_try in range(3):
+            if _sm_try > 0:
+                time.sleep(3.5 * _sm_try + random.uniform(0.5, 2.0))
+            root_xml = _fetch_allure_xml_via_relay("https://allureparfum.ru/sitemap.xml")
+            if root_xml:
+                break
         if not root_xml:
             return 0
         if "<sitemapindex" in root_xml.lower():
@@ -2087,9 +2093,15 @@ def load_allureparfum_sitemap_index() -> int:
             child_sitemaps.sort(key=lambda u: (0 if any(k in u.lower() for k in ("iblock", "katalog", "catalog", "product", "goods")) else 1, u))
             for sm_u in child_sitemaps[:12]:
                 try:
-                    sub_xml = _fetch_allure_xml_via_relay(sm_u)
+                    sub_xml = ""
+                    for _sub_try in range(2):
+                        if _sub_try > 0:
+                            time.sleep(2.5)
+                        sub_xml = _fetch_allure_xml_via_relay(sm_u)
+                        if sub_xml:
+                            break
                     _index_allure_sitemap_urls(sub_xml)
-                    time.sleep(0.35)
+                    time.sleep(0.6)
                 except Exception:
                     continue
         else:
@@ -3251,10 +3263,18 @@ async def parse_aromabutik_or_orental(
         saw_antibot_challenge = False
         saw_valid_store_page = False
 
-        # Быстрый чистый HTTP GET через Yandex RU Relay для AllureParfum (без лишних заголовков Playwright -> 200 OK и в 10 раз быстрее!)
+        # Быстрый чистый HTTP GET через Yandex RU Relay для AllureParfum (1 поток на шард + мягкий backoff при 503/429)
         if store_key == "allureparfum" and ACTIVE_RU_RELAY_URL:
-            for product_url, _ in candidate_urls[:6]:
-                h_code, final_u, h_html = await asyncio.to_thread(_fetch_allure_page_via_relay_get, product_url, 20.0)
+            global ALLURE_SEMAPHORE
+            if ALLURE_SEMAPHORE is None:
+                ALLURE_SEMAPHORE = asyncio.Semaphore(1)
+            for product_url, _ in candidate_urls[:4]:
+                async with ALLURE_SEMAPHORE:
+                    h_code, final_u, h_html = await asyncio.to_thread(_fetch_allure_page_via_relay_get, product_url, 20.0)
+                    if h_code in (429, 502, 503):
+                        await asyncio.sleep(random.uniform(2.5, 4.0))
+                        h_code, final_u, h_html = await asyncio.to_thread(_fetch_allure_page_via_relay_get, product_url, 20.0)
+                    await asyncio.sleep(random.uniform(0.7, 1.2))
                 if h_code in (404, 410):
                     saw_valid_store_page = True
                     continue
@@ -3267,7 +3287,7 @@ async def parse_aromabutik_or_orental(
                     low_h = f"{h1_t} {doc_t} {h_html[:800]}".lower()
                     if any(w in low_h for w in ("403 error forbidden", "доступ к сайту", "ddos-guard", "проверка вашего", "access denied")):
                         saw_antibot_challenge = True
-                        continue
+                        break
                     saw_valid_store_page = True
                     if not _is_new_store_page_match(brand, title, h1_t, doc_t, final_u, target_conc=target_conc):
                         continue
@@ -3279,9 +3299,7 @@ async def parse_aromabutik_or_orental(
                 elif h_code in (401, 403, 407, 429, 500, 502, 503):
                     print(f"    🛡️ [{store_name}] Relay HTTP {h_code} на {product_url}")
                     saw_antibot_challenge = True
-                    if h_code == 429 or ALLURE_SITEMAP_READY:
-                        break
-                    continue
+                    break
             if saw_valid_store_page:
                 return STATUS_NOT_FOUND, [], None, []
             return (STATUS_BLOCKED if saw_antibot_challenge else STATUS_NOT_FOUND), [], None, []
