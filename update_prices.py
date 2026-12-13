@@ -1760,7 +1760,8 @@ STORE_BRAND_SLUG_MAP = {
     "parfums de marly": ["parfums-de-marly"],
     "ex nihilo": ["ex-nihilo"],
     "le labo": ["le-labo"],
-    "byredo": ["byredo"],
+    "byredo": ["byredo", "byredo-parfums"],
+    "byredo parfums": ["byredo-parfums", "byredo"],
     "amouage": ["amouage"],
     "montale": ["montale"],
     "mancera": ["mancera"],
@@ -1859,8 +1860,11 @@ def build_direct_store_product_urls(store_key: str, base_domain: str, brand: str
         if not t_slug.startswith(b_slug):
             urls.append(f"{base_domain}/product/{t_slug}/")
     elif store_key == "orental":
-        for section in ("men-woman", "woman", "man"):
-            urls.append(f"{base_domain}/{section}/{b_slug}/{t_slug}/")
+        for bs in b_slugs[:2]:
+            for section in ("men-woman", "woman", "man"):
+                u_or = f"{base_domain}/{section}/{bs}/{t_slug}/"
+                if u_or not in urls:
+                    urls.append(u_or)
     elif store_key == "allureparfum":
         urls.append(f"{base_domain}/katalog/zhenskaya-parfyumeriya/{b_slug}/{b_slug}-{t_slug}.html")
         urls.append(f"{base_domain}/katalog/muzhskaya-parfyumeriya/{b_slug}/{b_slug}-{t_slug}.html")
@@ -4792,7 +4796,7 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v78.4 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v78.5 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
