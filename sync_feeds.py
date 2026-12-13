@@ -1705,9 +1705,18 @@ def sync_store_offers_to_supabase(
 
     print(f"💾 [{store_name}] Сохраняем в Supabase: найдено в наличии у {len(offers_by_perfume)} ароматов из {len(checked_perfume_ids)}...")
 
-    # 1. Удаляем старые цены ЭТОГО магазина для проверяемых ароматов пачками по 150 ID
-    for i in range(0, len(checked_perfume_ids), 50):
-        chunk_ids = checked_perfume_ids[i : i + 50]
+    # 0. Если аромат был в фиде как _seed_only (например Randewoo/Рив Гош), но live-обогащение не успело прогрузить страницу,
+    # НЕ удаляем его прежние цены в БД, чтобы не создавать ложное «Нет в наличии»!
+    skip_delete_pids: set[str] = set()
+    for pid, vol_map in offers_by_perfume.items():
+        has_real = any((v != "__seed__" and not o.get("_seed_only")) for v, o in vol_map.items())
+        if not has_real and vol_map:
+            skip_delete_pids.add(pid)
+    ids_to_delete = [pid for pid in checked_perfume_ids if pid not in skip_delete_pids]
+
+    # 1. Удаляем старые цены ЭТОГО магазина пачками по 20 ID (без statement timeout в Supabase)
+    for i in range(0, len(ids_to_delete), 20):
+        chunk_ids = ids_to_delete[i : i + 20]
         safe_db(
             supabase.table("perfume_prices")
             .delete()
