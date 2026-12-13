@@ -463,6 +463,7 @@ def download_feed_to_temp(url: str, store_name: str) -> str | None:
         t0 = time.time()
         with urllib.request.urlopen(req, timeout=120, context=ssl_ctx) as resp:
             content_enc = (resp.headers.get("Content-Encoding") or "").lower()
+            last_mod_hdr = (resp.headers.get("Last-Modified") or "").strip()
             total_bytes = 0
             with open(tmp_path, "wb") as out_f:
                 while True:
@@ -479,6 +480,7 @@ def download_feed_to_temp(url: str, store_name: str) -> str | None:
         with open(tmp_path, "rb") as f:
             magic = f.read(4)
 
+        final_xml_path = tmp_path
         if magic[:2] == b"\x1f\x8b" or "gzip" in content_enc:
             unz_path = tmp_path + ".xml"
             with gzip.open(tmp_path, "rb") as gz_in, open(unz_path, "wb") as f_out:
@@ -488,9 +490,8 @@ def download_feed_to_temp(url: str, store_name: str) -> str | None:
                         break
                     f_out.write(buf)
             os.remove(tmp_path)
-            return unz_path
-
-        if magic[:2] == b"PK":
+            final_xml_path = unz_path
+        elif magic[:2] == b"PK":
             with zipfile.ZipFile(tmp_path, "r") as zf:
                 xml_names = [n for n in zf.namelist() if n.lower().endswith((".xml", ".yml"))]
                 target_member = xml_names[0] if xml_names else zf.namelist()[0]
@@ -502,9 +503,23 @@ def download_feed_to_temp(url: str, store_name: str) -> str | None:
                             break
                         f_out.write(buf)
             os.remove(tmp_path)
-            return unz_path
+            final_xml_path = unz_path
 
-        return tmp_path
+        try:
+            with open(final_xml_path, "rb") as _hf:
+                head_txt = _hf.read(1500).decode("utf-8", errors="ignore")
+            m_dt = re.search(r'<yml_catalog[^>]*\bdate=["\']([^"\']+)["\']', head_txt, re.I)
+            yml_dt = m_dt.group(1).strip() if m_dt else ""
+            if yml_dt or last_mod_hdr:
+                parts_dt = []
+                if yml_dt:
+                    parts_dt.append(f"yml_catalog date={yml_dt}")
+                if last_mod_hdr:
+                    parts_dt.append(f"Last-Modified={last_mod_hdr}")
+                print(f"   📅 [{store_name}] Дата обновления фида: {' | '.join(parts_dt)}")
+        except Exception:
+            pass
+        return final_xml_path
     except Exception as e:
         print(f"   ⚠️ [{store_name}] Не удалось скачать фид: {e}")
         try:
@@ -1762,7 +1777,7 @@ def main():
         total_shards = 1
     shard_txt = f" шард {shard_idx + 1}/{total_shards}" if total_shards > 1 else ""
     scope_txt = f" [{only_store}{shard_txt}]" if (only_store or shard_txt) else ""
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v2.4{scope_txt}{' (тест: ' + search_q + ')' if search_q else ''}...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v2.5{scope_txt}{' (тест: ' + search_q + ')' if search_q else ''}...")
 
     perfumes = fetch_all_perfumes_from_db(search_query=search_q)
     if not perfumes:
