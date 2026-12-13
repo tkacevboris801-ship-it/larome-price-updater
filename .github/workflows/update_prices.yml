@@ -37,7 +37,6 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          RU_PROXY: ${{ secrets.RU_PROXY }}
         run: |
           echo "🎯 Быстрое точечное обновление по запросу: ${{ github.event.inputs.search_query }}"
           xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python update_prices.py "${{ github.event.inputs.search_query }}" --workers 2
@@ -71,7 +70,6 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          RU_PROXY: ${{ secrets.RU_PROXY }}
         run: |
           echo "🚀 Запуск равномерного шарда #${{ matrix.shard }}/30 (100% покрытие базы)"
           xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python update_prices.py --shard "${{ matrix.shard }}" --total-shards 30 --workers 2
