@@ -8,10 +8,15 @@ on:
         description: 'Быстрый тест 1 аромата за 30 сек (например: Tom Ford Noir de Noir). Оставь пустым для обновления базы!'
         required: false
         default: ''
-      batch_size:
-        description: 'Ароматов на 1 шард (25 x 600 = 15000 духов)'
+      force_all:
+        description: 'Переобновить ВСЕ ароматы заново (false = только новинки без 3-уровневой пирамиды, ~5-15 мин)'
+        type: boolean
         required: false
-        default: '600'
+        default: false
+      batch_size:
+        description: 'Ароматов на 1 шард (20 x 750 = 15000 духов, все 20 шардов идут в 1 волну)'
+        required: false
+        default: '750'
 
 concurrency:
   group: sillage-fragrantica-sync
@@ -49,11 +54,11 @@ jobs:
   sync-fragrantica-shard:
     if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.search_query == '' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 70
+    timeout-minutes: 80
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
 
     steps:
       - name: Checkout repository
@@ -76,7 +81,11 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: |
-          BATCH="${{ github.event.inputs.batch_size || '600' }}"
+          BATCH="${{ github.event.inputs.batch_size || '750' }}"
           OFFSET=$(( ${{ matrix.shard }} * BATCH ))
-          echo "🌿 Запуск шарда #${{ matrix.shard }}: offset=$OFFSET, limit=$BATCH"
-          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python sync_fragrantica.py --offset "$OFFSET" --limit "$BATCH" --workers 4
+          EXTRA_FLAGS="--only-missing"
+          if [ "${{ github.event.inputs.force_all }}" = "true" ]; then
+            EXTRA_FLAGS=""
+          fi
+          echo "🌿 Запуск шарда #${{ matrix.shard }}: offset=$OFFSET, limit=$BATCH $EXTRA_FLAGS"
+          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python sync_fragrantica.py --offset "$OFFSET" --limit "$BATCH" --workers 4 $EXTRA_FLAGS
