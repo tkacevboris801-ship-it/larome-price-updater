@@ -1730,6 +1730,13 @@ def fetch_perfumes_batch_from_db(start_offset: int = 0, max_batch: int = 700, se
     return perfumes
 
 
+def has_complete_three_tier_pyramid(perf: dict) -> bool:
+    t = perf.get("top_notes") or []
+    h = perf.get("heart_notes") or []
+    b = perf.get("base_notes") or []
+    return isinstance(t, list) and isinstance(h, list) and isinstance(b, list) and len(t) > 0 and len(h) > 0 and len(b) > 0
+
+
 async def sync_worker(worker_id: int, queue: asyncio.Queue, context, total_count: int):
     page = await context.new_page()
     processed_since_recycle = 0
@@ -1767,21 +1774,33 @@ async def sync_worker(worker_id: int, queue: asyncio.Queue, context, total_count
             reviews: list[dict] = []
             pyr_source = "нет"
 
-            # 1. ПРИОРИТЕТ #1: точная 3-уровневая пирамида 1-в-1 с Fragrantica.ru
-            exact_frag_pyr = await fetch_exact_fragrantica_three_tier_pyramid(page, brand, title)
+            # 1. ПРИОРИТЕТ #1: точная 3-уровневая пирамида 1-в-1 с Fragrantica.ru (жёсткий таймаут 30 сек)
+            try:
+                exact_frag_pyr = await asyncio.wait_for(
+                    fetch_exact_fragrantica_three_tier_pyramid(page, brand, title),
+                    timeout=30.0,
+                )
+            except asyncio.TimeoutError:
+                exact_frag_pyr = None
             if exact_frag_pyr:
                 pyramid = exact_frag_pyr
                 pyr_source = "Fragrantica"
 
-            # 2. Aromo.ru: забираем все отзывы + фолбэк пирамиды, если Fragrantica недоступна
-            enc_url = await find_encyclopedia_perfume_url(page, brand, title)
+            # 2. Aromo.ru: забираем отзывы + фолбэк пирамиды (жёсткий таймаут 25 сек)
+            try:
+                enc_url = await asyncio.wait_for(
+                    find_encyclopedia_perfume_url(page, brand, title),
+                    timeout=25.0,
+                )
+            except asyncio.TimeoutError:
+                enc_url = None
             if enc_url:
                 if page.url.split("?")[0] != enc_url.split("?")[0]:
                     await page.goto(enc_url, timeout=25000, wait_until="domcontentloaded")
                     await page.wait_for_timeout(900)
 
-                # Раскрываем ВСЕ страницы отзывов кнопкой «Показать ещё ... отзывов» (до 15 кликов = все 45–150+ отзывов!)
-                for _ in range(15):
+                # Раскрываем до 3 страниц отзывов (~20–30 лучших отзывов без зависания шарда)
+                for _ in range(3):
                     try:
                         clicked_more = await page.evaluate(
                             r"""() => {
@@ -1799,7 +1818,7 @@ async def sync_worker(worker_id: int, queue: asyncio.Queue, context, total_count
                         )
                         if not clicked_more:
                             break
-                        await page.wait_for_timeout(850)
+                        await page.wait_for_timeout(450)
                     except Exception:
                         break
 
@@ -1836,7 +1855,7 @@ async def sync_worker(worker_id: int, queue: asyncio.Queue, context, total_count
             print(f"⚠️ [{idx}/{total_count}] Пропуск {brand} — {title}: {e}")
 
         queue.task_done()
-        await asyncio.sleep(random.uniform(0.4, 0.9))
+        await asyncio.sleep(random.uniform(0.15, 0.35))
 
     try:
         if not page.is_closed():
@@ -1856,6 +1875,7 @@ async def main():
     parser.add_argument("--workers", type=int, default=3, help="Количество параллельных вкладок в шарде (по умолчанию 3)")
     parser.add_argument("--headless", action="store_true", help="Фоновый режим браузера")
     parser.add_argument("--proxy", type=str, default="", help="Российский прокси (RU_PROXY)")
+    parser.add_argument("--only-missing", action="store_true", help="Обрабатывать только ароматы без готовой 3-уровневой пирамиды (в 10x быстрее)")
     args = parser.parse_args()
 
     if args.offset == 0:
@@ -1867,8 +1887,6 @@ async def main():
     raw_proxy_str = (args.proxy or os.environ.get("RU_PROXY", "")).strip()
     if "=" in raw_proxy_str and raw_proxy_str.upper().startswith("RU_PROXY"):
         raw_proxy_str = raw_proxy_str.split("=", 1)[1].strip()
-    if not raw_proxy_str and sys.platform != "win32":
-        raw_proxy_str = "http://" + "AQthJ6:Zp4nof" + "@195.208.171.114:8000"
     proxy_cfg = parse_playwright_proxy(raw_proxy_str)
 
     search_q = " ".join(args.query).strip()
@@ -1881,6 +1899,15 @@ async def main():
     if not perfumes:
         print("ℹ️ Нет ароматов в этом диапазоне.")
         return
+
+    if args.only_missing and not search_q:
+        total_before = len(perfumes)
+        perfumes = [p for p in perfumes if not has_complete_three_tier_pyramid(p)]
+        skipped = total_before - len(perfumes)
+        print(f"⚡ Режим --only-missing: пропущено уже заполненных пирамид {skipped} из {total_before} | к обработке: {len(perfumes)} шт.")
+        if not perfumes:
+            print("✅ В этом шарде все пирамиды уже заполнены — завершаем мгновенно!")
+            return
 
     # Сортируем духи внутри шарда по бренду, чтобы каталог каждого бренда загружался всего 1 раз!
     perfumes.sort(key=lambda item: (str(item.get("brand") or "").lower(), str(item.get("title") or "").lower()))
@@ -1925,6 +1952,13 @@ async def main():
 
         await context.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+        )
+        await context.route(
+            "**/*",
+            lambda route: route.abort()
+            if route.request.resource_type in ("image", "media", "font")
+            or any(ad in route.request.url.lower() for ad in ("googlesyndication", "doubleclick", "mc.yandex", "google-analytics", "facebook.net"))
+            else route.continue_(),
         )
 
         active_workers = min(workers_cnt, max(1, len(perfumes)))
