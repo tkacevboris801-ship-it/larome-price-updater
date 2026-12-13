@@ -1,6 +1,7 @@
 name: Sillage Official XML Feeds Sync (GoldApple, RiveGauche, Letual, Randewoo)
 
 on:
+  # Автозапуск по расписанию управляется через Yandex Cloud Timer (Ежедневно в 06:25 МСК -> workflow_dispatch)
   workflow_dispatch:
     inputs:
       search_query:
@@ -41,7 +42,6 @@ jobs:
           PYTHONUNBUFFERED: "1"
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          RU_PROXY: ${{ secrets.RU_PROXY }}
           LIVE_ENRICH_LIMIT: "20000"
           LIVE_ENRICH_MAX_SECONDS: "1800"
         run: |
@@ -83,7 +83,6 @@ jobs:
           PYTHONUNBUFFERED: "1"
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          RU_PROXY: ${{ secrets.RU_PROXY }}
           LIVE_ENRICH_LIMIT: "20000"
           LIVE_ENRICH_MAX_SECONDS: "1800"
         run: |
@@ -97,9 +96,10 @@ jobs:
 
   sync-randewoo-sharded:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 55
     strategy:
       fail-fast: false
+      max-parallel: 5
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     steps:
@@ -120,16 +120,15 @@ jobs:
           pip install supabase requests playwright
           playwright install chromium
 
-      - name: Run Randewoo feed + 4-tab live volumes (shard ${{ matrix.shard }}/15)
+      - name: Run Randewoo feed + gentle 2-tab live volumes (shard ${{ matrix.shard }}/15)
         if: github.event.inputs.search_query == '' || matrix.shard == 0
         env:
           PYTHONUNBUFFERED: "1"
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          RU_PROXY: ${{ secrets.RU_PROXY }}
           RANDEWOO_LIVE_LIMIT: "20000"
-          RANDEWOO_TABS: "4"
-          LIVE_ENRICH_MAX_SECONDS: "1800"
+          RANDEWOO_TABS: "2"
+          LIVE_ENRICH_MAX_SECONDS: "2400"
         run: |
           if [ -n "${{ github.event.inputs.search_query }}" ]; then
             echo "🎯 Быстрый тест [Randewoo] по запросу: ${{ github.event.inputs.search_query }}"
