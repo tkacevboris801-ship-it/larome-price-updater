@@ -192,7 +192,7 @@ def main():
     up.ACTIVE_RU_RELAY_URL = (
         os.environ.get("RU_RELAY_URL") or "https://functions.yandexcloud.net/d4ei70rrv3jioggqbpde"
     ).strip()
-    up.ACTIVE_RU_RELAY_TOKEN = (os.environ.get("RU_RELAY_TOKEN") or "").strip()
+    up.ACTIVE_RU_RELAY_TOKEN = (os.environ.get("RU_RELAY_TOKEN") or "sillage_ru_2026").strip()
 
     print(
         f"🌸 ЗАПУСК ТИХОЙ СИНХРОНИЗАЦИИ [{STORE_NAME}] (1 поток, без Playwright)"
