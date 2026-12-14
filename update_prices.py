@@ -57,7 +57,10 @@ def canonical_brand_slug(brand: str) -> str:
 
 from urllib.parse import quote, quote_plus, urljoin
 from bs4 import BeautifulSoup
-from playwright.async_api import async_playwright
+try:
+    from playwright.async_api import async_playwright
+except ImportError:
+    async_playwright = None
 from supabase import Client, ClientOptions, create_client
 
 
@@ -4110,17 +4113,7 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
                 "search_urls": [],
                 "card_sel": "tr, li, div",
             },
-            {
-                "key": "allureparfum",
-                "name": "AllureParfum",
-                "base": "https://allureparfum.ru",
-                "search_url": f"https://allureparfum.ru/search?q={encoded_plus}",
-                "search_urls": [
-                    f"https://allureparfum.ru/search?q={encoded_plus}",
-                    f"https://allureparfum.ru/search/?q={encoded_plus}",
-                ],
-                "card_sel": '[class*="product"], [class*="item"], [class*="t-store"], article',
-            },
+            # AllureParfum вынесен в отдельный тихий 1-поточный скрипт sync_allureparfum.py (без 503 на общем IP релея)
         ]
 
         for ext_st in extra_trusted_stores:
@@ -4871,12 +4864,7 @@ async def main():
         print("⚠️ Ароматы не найдены.")
         return
 
-    if not search_filter and len(perfumes) >= 10:
-        sm_cnt = await asyncio.to_thread(load_allureparfum_sitemap_index)
-        if ALLURE_SITEMAP_READY:
-            print(f"🗺️ AllureParfum sitemap.xml загружен: {sm_cnt} карточек (0 лишних запросов к несуществующим ароматам!)")
-        else:
-            print("⚠️ AllureParfum sitemap.xml не загрузился — работаем в стандартном режиме.")
+    # AllureParfum sitemap.xml теперь загружается один раз в отдельном скрипте sync_allureparfum.py
 
     cached_price_cnt = preload_shard_prices(perfumes)
     print(f"💾 Предзагружено {cached_price_cnt} текущих цен шарда (пакетный режим экономии трафика Supabase)")
