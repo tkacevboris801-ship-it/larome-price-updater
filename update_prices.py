@@ -763,7 +763,7 @@ def save_scraped_reviews_to_db(perfume_id: str, reviews: list[dict]):
     """
     safe_db(
         supabase.table("perfume_prices")
-        .delete()
+        .delete(returning="minimal")
         .eq("perfume_id", perfume_id)
         .eq("volume", "REVIEW")
         .neq("store_name", "fragrantica")
@@ -782,7 +782,7 @@ def save_scraped_reviews_to_db(perfume_id: str, reviews: list[dict]):
             if not str(r.get("comment") or "").lower().startswith("[src:fragrantica|")
         ]
         if ids_to_del:
-            supabase.table("perfume_reviews").delete().in_("id", ids_to_del).execute()
+            supabase.table("perfume_reviews").delete(returning="minimal").in_("id", ids_to_del).execute()
     except Exception:
         pass
 
@@ -3811,15 +3811,15 @@ def cleanup_duplicate_perfumes_in_db():
             dup_id = dup["id"]
             for tbl in ("perfume_prices", "perfume_reviews", "user_shelves", "user_notes", "price_alerts"):
                 try:
-                    supabase.table(tbl).update({"perfume_id": keep_id}).eq("perfume_id", dup_id).execute()
+                    supabase.table(tbl).update({"perfume_id": keep_id}, returning="minimal").eq("perfume_id", dup_id).execute()
                 except Exception:
                     pass
                 try:
-                    supabase.table(tbl).delete().eq("perfume_id", dup_id).execute()
+                    supabase.table(tbl).delete(returning="minimal").eq("perfume_id", dup_id).execute()
                 except Exception:
                     pass
             try:
-                supabase.table("perfumes").delete().eq("id", dup_id).execute()
+                supabase.table("perfumes").delete(returning="minimal").eq("id", dup_id).execute()
                 removed_count += 1
             except Exception:
                 pass
@@ -3832,7 +3832,7 @@ def cleanup_corrupted_db_data():
     try:
         safe_db(
             supabase.table("perfume_prices")
-            .delete()
+            .delete(returning="minimal")
             .eq("volume", "REVIEW")
             .neq("store_name", "fragrantica")
         )
@@ -3848,7 +3848,7 @@ def cleanup_corrupted_db_data():
             if not str(r.get("comment") or "").lower().startswith("[src:fragrantica|")
         ]
         for i in range(0, len(del_rev_ids), 100):
-            safe_db(supabase.table("perfume_reviews").delete().in_("id", del_rev_ids[i : i + 100]))
+            safe_db(supabase.table("perfume_reviews").delete(returning="minimal").in_("id", del_rev_ids[i : i + 100]))
     except Exception:
         pass
     try:
@@ -3869,7 +3869,7 @@ def cleanup_corrupted_db_data():
                     bad_ids_to_del.append(r["id"])
         for i in range(0, len(bad_ids_to_del), 100):
             ch = bad_ids_to_del[i : i + 100]
-            safe_db(supabase.table("perfume_prices").delete().in_("id", ch))
+            safe_db(supabase.table("perfume_prices").delete(returning="minimal").in_("id", ch))
         if bad_ids_to_del:
             print(f"🧹 Удалено ошибочных цен отливантов/пробников под видом флаконов: {len(bad_ids_to_del)} шт.")
     except Exception:
@@ -3944,10 +3944,10 @@ def cleanup_corrupted_db_data():
     # Пакетное обнуление пачками по 150 ID за 1 запрос (в 150 раз быстрее поштучного обновления!)
     for i in range(0, len(zero_ids), 150):
         chunk = zero_ids[i : i + 150]
-        safe_db(supabase.table("perfumes").update({"price": 0}).in_("id", chunk))
+        safe_db(supabase.table("perfumes").update({"price": 0}, returning="minimal").in_("id", chunk))
 
     for row_id, real_min in min_updates:
-        safe_db(supabase.table("perfumes").update({"price": real_min}).eq("id", row_id))
+        safe_db(supabase.table("perfumes").update({"price": real_min}, returning="minimal").eq("id", row_id))
 
     print(f"✨ База синхронизирована: обнулено «Нет в наличии» у {len(zero_ids)} духов, выровнена минимальная цена у {len(min_updates)} духов!\n")
 
@@ -4045,7 +4045,7 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
         if bad_url_stores:
             safe_db(
                 supabase.table("perfume_prices")
-                .delete()
+                .delete(returning="minimal")
                 .eq("perfume_id", perfume_id)
                 .in_("store_name", list(bad_url_stores))
                 .neq("volume", "REVIEW")
@@ -4272,20 +4272,52 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
                 all_scraped_reviews.extend(l_reviews)
 
 
-        # 5. Экономная запись цен в БД (минус 90% запросов и логов Supabase!)
-        # Очищаем в БД ТОЛЬКО те магазины, которые вернули новые цены или подтвердили отсутствие товара И реально были в БД!
+        # 5. Экономная запись цен в БД (минус 90% запросов, логов и Egress Supabase!)
+        # Очищаем и перезаписываем ТОЛЬКО те магазины, у которых реально изменились цены, объёмы или ссылки!
         stores_to_clean_set = {off["store_name"] for off in found_offers} | set(confirmed_not_found_stores) | {"Арома-Бутик"}
-        actually_existing_to_clean = [s for s in stores_to_clean_set if s in existing_store_names]
-        if actually_existing_to_clean:
+        existing_by_store: dict[str, list[tuple[str, int, str]]] = {}
+        for r in cached_rows:
+            if r.get("volume") == "REVIEW":
+                continue
+            sn = (r.get("store_name") or "").strip()
+            if not sn or sn in bad_url_stores:
+                continue
+            existing_by_store.setdefault(sn, []).append((
+                str(r.get("volume") or "").strip(),
+                int(r.get("price") or 0),
+                str(r.get("store_url") or "").strip(),
+            ))
+        new_by_store: dict[str, list[tuple[str, int, str]]] = {}
+        for off in found_offers:
+            sn = (off.get("store_name") or "").strip()
+            new_by_store.setdefault(sn, []).append((
+                str(off.get("volume") or "").strip(),
+                int(off.get("price") or 0),
+                str(off.get("store_url") or "").strip(),
+            ))
+
+        changed_stores_to_delete: list[str] = []
+        changed_stores_to_insert: set[str] = set()
+        for sn in stores_to_clean_set:
+            old_sig = sorted(existing_by_store.get(sn, []))
+            new_sig = sorted(new_by_store.get(sn, []))
+            if old_sig == new_sig:
+                continue
+            if sn in existing_store_names:
+                changed_stores_to_delete.append(sn)
+            if new_sig:
+                changed_stores_to_insert.add(sn)
+
+        if changed_stores_to_delete:
             safe_db(
                 supabase.table("perfume_prices")
-                .delete()
+                .delete(returning="minimal")
                 .eq("perfume_id", perfume_id)
-                .in_("store_name", actually_existing_to_clean)
+                .in_("store_name", changed_stores_to_delete)
                 .neq("volume", "REVIEW")
             )
 
-        if found_offers:
+        if changed_stores_to_insert:
             rows_to_insert = [
                 {
                     "perfume_id": perfume_id,
@@ -4295,41 +4327,17 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
                     "store_url": off["store_url"],
                 }
                 for off in found_offers
+                if (off.get("store_name") or "").strip() in changed_stores_to_insert
             ]
-            safe_db(supabase.table("perfume_prices").insert(rows_to_insert))
+            if rows_to_insert:
+                safe_db(supabase.table("perfume_prices").insert(rows_to_insert, returning="minimal"))
 
         # 6. Сохранение отзывов с сайтов
         if all_scraped_reviews:
             save_scraped_reviews_to_db(perfume_id, all_scraped_reviews)
 
         update_payload = {}
-        # ЗАЩИТА ПИРАМИДЫ НОТ: проверяем существующие ноты точечно ТОЛЬКО если магазин реально нашёл пирамиду
-        if best_pyramid:
-            has_existing_pyramid = bool(
-                (perfume.get("top_notes") and len(perfume.get("top_notes")) > 0)
-                or (perfume.get("heart_notes") and len(perfume.get("heart_notes")) > 0)
-                or (perfume.get("base_notes") and len(perfume.get("base_notes")) > 0)
-            )
-            if not has_existing_pyramid and "top_notes" not in perfume:
-                n_res = safe_db(
-                    supabase.table("perfumes")
-                    .select("top_notes, heart_notes, base_notes")
-                    .eq("id", perfume_id)
-                    .limit(1)
-                )
-                n_row = (n_res.data[0] if n_res and getattr(n_res, "data", None) else {}) or {}
-                has_existing_pyramid = bool(
-                    (n_row.get("top_notes") and len(n_row.get("top_notes")) > 0)
-                    or (n_row.get("heart_notes") and len(n_row.get("heart_notes")) > 0)
-                    or (n_row.get("base_notes") and len(n_row.get("base_notes")) > 0)
-                )
-            if not has_existing_pyramid:
-                if best_pyramid.get("top_notes"):
-                    update_payload["top_notes"] = best_pyramid["top_notes"]
-                if best_pyramid.get("heart_notes"):
-                    update_payload["heart_notes"] = best_pyramid["heart_notes"]
-                if best_pyramid.get("base_notes"):
-                    update_payload["base_notes"] = best_pyramid["base_notes"]
+        # Пирамидами нот занимается отдельный скрипт sync_fragrantica.py — не тратим ~3 500 лишних SELECT-запросов к Supabase
 
         # Считаем реальную минимальную цену прямо в памяти (из оставшихся кешированных магазинов + свежих found_offers)
         rem_prices = [
@@ -4350,9 +4358,9 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
             update_payload["price"] = new_min_price
 
         if update_payload:
-            safe_db(supabase.table("perfumes").update(update_payload).eq("id", perfume_id))
+            safe_db(supabase.table("perfumes").update(update_payload, returning="minimal").eq("id", perfume_id))
 
-        pyr_info = " + 🌿Пирамида" if best_pyramid else ""
+        pyr_info = ""
         rev_info = f" + 💬Отзывов: {len(all_scraped_reviews)}" if all_scraped_reviews else ""
         not_found_info = f" | Нет в наличии: {', '.join(confirmed_not_found_stores)}" if confirmed_not_found_stores else ""
         blocked_info = f" | 🛡️Антибот: {', '.join(blocked_stores)}" if blocked_stores else ""
