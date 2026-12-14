@@ -3263,18 +3263,13 @@ async def parse_aromabutik_or_orental(
         saw_antibot_challenge = False
         saw_valid_store_page = False
 
-        # Быстрый чистый HTTP GET через Yandex RU Relay для AllureParfum (1 поток на шард + мягкий backoff при 503/429)
+        # Быстрый чистый HTTP GET через Yandex RU Relay для AllureParfum (внешний ALLURE_SEMAPHORE уже держит 1 поток на шард + мягкий backoff при 503/429)
         if store_key == "allureparfum" and ACTIVE_RU_RELAY_URL:
-            global ALLURE_SEMAPHORE
-            if ALLURE_SEMAPHORE is None:
-                ALLURE_SEMAPHORE = asyncio.Semaphore(1)
             for product_url, _ in candidate_urls[:4]:
-                async with ALLURE_SEMAPHORE:
+                h_code, final_u, h_html = await asyncio.to_thread(_fetch_allure_page_via_relay_get, product_url, 20.0)
+                if h_code in (429, 502, 503):
+                    await asyncio.sleep(random.uniform(2.5, 4.0))
                     h_code, final_u, h_html = await asyncio.to_thread(_fetch_allure_page_via_relay_get, product_url, 20.0)
-                    if h_code in (429, 502, 503):
-                        await asyncio.sleep(random.uniform(2.5, 4.0))
-                        h_code, final_u, h_html = await asyncio.to_thread(_fetch_allure_page_via_relay_get, product_url, 20.0)
-                    await asyncio.sleep(random.uniform(0.7, 1.2))
                 if h_code in (404, 410):
                     saw_valid_store_page = True
                     continue
