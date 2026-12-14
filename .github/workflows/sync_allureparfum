@@ -1,0 +1,46 @@
+name: Sillage AllureParfum Gentle Sync
+
+on:
+  # Автозапуск по расписанию управляется через Yandex Cloud Timer (например, через день в 09:45 МСК -> workflow_dispatch)
+  workflow_dispatch:
+    inputs:
+      search_query:
+        description: 'Быстрый тест 1 аромата за 15 сек (например: Mancera Eternal Wood). Оставь пустым для полной синхронизации!'
+        required: false
+        default: ''
+
+concurrency:
+  group: sillage-sync-allureparfum
+  cancel-in-progress: false
+
+jobs:
+  sync-allureparfum:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies (no Chromium needed)
+        run: |
+          pip install --upgrade pip
+          pip install beautifulsoup4 supabase
+
+      - name: Run gentle 1-thread AllureParfum sync
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          if [ -n "${{ github.event.inputs.search_query }}" ]; then
+            echo "🎯 Тест AllureParfum по запросу: ${{ github.event.inputs.search_query }}"
+            python -u sync_allureparfum.py "${{ github.event.inputs.search_query }}"
+          else
+            echo "🌸 Полная тихая 1-поточная синхронизация AllureParfum..."
+            python -u sync_allureparfum.py
+          fi
