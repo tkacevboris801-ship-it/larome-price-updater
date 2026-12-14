@@ -40,7 +40,7 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: |
           echo "🎯 Быстрое точечное обновление по запросу: ${{ github.event.inputs.search_query }}"
-          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python update_prices.py "${{ github.event.inputs.search_query }}" --workers 2
+          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python -u update_prices.py "${{ github.event.inputs.search_query }}" --workers 2
 
   update-prices-shard:
     if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.search_query == '' }}
@@ -48,7 +48,7 @@ jobs:
     timeout-minutes: 210
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 8
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
 
@@ -74,4 +74,4 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: |
           echo "🚀 Запуск равномерного шарда #${{ matrix.shard }}/30 (100% покрытие базы)"
-          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python update_prices.py --shard "${{ matrix.shard }}" --total-shards 30 --workers 2
+          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python -u update_prices.py --shard "${{ matrix.shard }}" --total-shards 30 --workers 2
