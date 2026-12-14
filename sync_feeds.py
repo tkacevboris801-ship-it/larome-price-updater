@@ -1695,6 +1695,7 @@ def sync_store_offers_to_supabase(
     store_name: str,
     offers_by_perfume: dict[str, dict[str, dict]],
     checked_perfume_ids: list[str],
+    old_prices_by_id: dict[str, int] | None = None,
 ):
     """
     Обновляет записи в `perfume_prices` СТРОГО для `store_name` (Золотое Яблоко / Рив Гош / Л'Этуаль).
@@ -1719,7 +1720,7 @@ def sync_store_offers_to_supabase(
         chunk_ids = ids_to_delete[i : i + 20]
         safe_db(
             supabase.table("perfume_prices")
-            .delete()
+            .delete(returning="minimal")
             .eq("store_name", store_name)
             .neq("volume", "REVIEW")
             .in_("perfume_id", chunk_ids)
@@ -1740,7 +1741,7 @@ def sync_store_offers_to_supabase(
             })
 
     for i in range(0, len(rows_to_insert), 300):
-        safe_db(supabase.table("perfume_prices").insert(rows_to_insert[i : i + 300]))
+        safe_db(supabase.table("perfume_prices").insert(rows_to_insert[i : i + 300], returning="minimal"))
 
     # 3. Обновляем минимальную цену `perfumes.price` для всех ароматов, у которых обновились предложения
     updated_pids = list(offers_by_perfume.keys())
@@ -1760,7 +1761,11 @@ def sync_store_offers_to_supabase(
             if pr > 0 and (pid not in min_by_pid or pr < min_by_pid[pid]):
                 min_by_pid[pid] = pr
         for pid, min_p in min_by_pid.items():
-            safe_db(supabase.table("perfumes").update({"price": min_p}).eq("id", pid))
+            if old_prices_by_id is not None and old_prices_by_id.get(pid) == min_p:
+                continue
+            safe_db(supabase.table("perfumes").update({"price": min_p}, returning="minimal").eq("id", pid))
+            if old_prices_by_id is not None:
+                old_prices_by_id[pid] = min_p
 
     print(f"   ✅ [{store_name}] Готово! Записано {len(rows_to_insert)} предложений по {len(offers_by_perfume)} ароматам.")
 
@@ -1797,6 +1802,7 @@ def main():
     brand_index = build_perfume_index(perfumes)
     all_checked_ids = [str(p["id"]) for p in perfumes]
     perfume_names_by_id = {str(p["id"]): f"{p.get('brand', '')} — {p.get('title', '')}" for p in perfumes}
+    old_prices_by_id = {str(p["id"]): int(p.get("price") or 0) for p in perfumes}
 
     selected_feeds = [
         (sn, urls) for sn, urls in DEFAULT_FEEDS
@@ -1863,7 +1869,7 @@ def main():
                 for nm in near_misses:
                     print(f"      • {nm}")
 
-        sync_store_offers_to_supabase(store_name, offers_by_perfume, checked_for_store)
+        sync_store_offers_to_supabase(store_name, offers_by_perfume, checked_for_store, old_prices_by_id=old_prices_by_id)
 
     print("\n🎉 Синхронизация официальных фидов успешно завершена!")
 
