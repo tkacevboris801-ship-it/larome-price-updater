@@ -1,6 +1,7 @@
 import argparse
 import os
 import random
+import re
 import sys
 import time
 from bs4 import BeautifulSoup
@@ -8,6 +9,7 @@ from bs4 import BeautifulSoup
 import update_prices as up
 
 STORE_NAME = "AllureParfum"
+PROBE_URL = "https://allureparfum.ru/katalog/uniseks-parfyumeriya/mancera/eternal-wood.html"
 
 
 def preload_all_allure_prices() -> dict[str, list[dict]]:
@@ -57,6 +59,67 @@ def sync_perfume_min_price(perfume_id: str, old_price: int) -> int:
             .eq("id", perfume_id)
         )
     return new_min
+
+
+def load_allure_sitemap_verbose() -> tuple[int, int]:
+    """
+    Загружает sitemap AllureParfum (проверяя robots.txt и sitemap.xml) с подробным логом HTTP-кодов.
+    Возвращает (кол-во_ссылок, последний_http_код).
+    """
+    up.ALLURE_SITEMAP_READY = False
+    up.ALLURE_SITEMAP_URLS.clear()
+    up.ALLURE_SITEMAP_BY_BRAND.clear()
+
+    sitemap_candidates: list[str] = []
+    # 1. Пробуем robots.txt — там часто указан точный путь до sitemap
+    st_rob, _, rob_txt = up._fetch_allure_page_via_relay_get("https://allureparfum.ru/robots.txt", timeout_sec=20.0)
+    print(f"🔎 [{STORE_NAME}] robots.txt -> HTTP {st_rob} ({len(rob_txt)} симв.)")
+    if st_rob == 200 and rob_txt and not rob_txt.startswith("__ERR__:"):
+        for m in re.findall(r"^\s*Sitemap:\s*(https?://\S+)", rob_txt, flags=re.I | re.M):
+            u = m.strip()
+            if u not in sitemap_candidates:
+                sitemap_candidates.append(u)
+
+    for fallback_u in ("https://allureparfum.ru/sitemap.xml", "https://allureparfum.ru/sitemap_index.xml"):
+        if fallback_u not in sitemap_candidates:
+            sitemap_candidates.append(fallback_u)
+
+    last_code = st_rob
+    root_xml = ""
+    chosen_u = ""
+    for sm_url in sitemap_candidates:
+        time.sleep(1.5)
+        st, _, body = up._fetch_allure_page_via_relay_get(sm_url, timeout_sec=25.0)
+        last_code = st
+        preview = body[:120].replace("\n", " ") if body else ""
+        print(f"🔎 [{STORE_NAME}] {sm_url} -> HTTP {st} ({len(body)} симв.) | {preview}")
+        if st == 200 and body and not body.startswith("__ERR__:") and ("<urlset" in body.lower() or "<sitemapindex" in body.lower()):
+            root_xml = body
+            chosen_u = sm_url
+            break
+
+    if not root_xml:
+        return 0, last_code
+
+    if "<sitemapindex" in root_xml.lower():
+        child_sitemaps = re.findall(r"<loc>\s*(https?://[^<\s]+\.xml[^<\s]*)\s*</loc>", root_xml, flags=re.I)
+        child_sitemaps.sort(
+            key=lambda u: (0 if any(k in u.lower() for k in ("iblock", "katalog", "catalog", "product", "goods")) else 1, u)
+        )
+        print(f"   📂 Найдено дочерних sitemap в {chosen_u}: {len(child_sitemaps)} шт.")
+        for sm_u in child_sitemaps[:12]:
+            time.sleep(1.2)
+            st_c, _, sub_xml = up._fetch_allure_page_via_relay_get(sm_u, timeout_sec=25.0)
+            if st_c == 200 and sub_xml and not sub_xml.startswith("__ERR__:"):
+                up._index_allure_sitemap_urls(sub_xml)
+            else:
+                print(f"   ⚠️ Дочерний {sm_u} -> HTTP {st_c}")
+    else:
+        up._index_allure_sitemap_urls(root_xml)
+
+    if len(up.ALLURE_SITEMAP_URLS) >= 500:
+        up.ALLURE_SITEMAP_READY = True
+    return len(up.ALLURE_SITEMAP_URLS), 200
 
 
 def fetch_allure_offers_for_perfume(
@@ -119,7 +182,7 @@ def main():
     except Exception:
         pass
 
-    parser = argparse.ArgumentParser(description="Тихая однопоточная синхронизация цен AllureParfum через sitemap.xml")
+    parser = argparse.ArgumentParser(description="Тихая однопоточная синхронизация цен AllureParfum")
     parser.add_argument("query", nargs="*", help="Быстрый тест 1 аромата (например: Mancera Eternal Wood)")
     parser.add_argument("--pause-min", type=float, default=1.4, help="Мин. пауза между запросами (сек)")
     parser.add_argument("--pause-max", type=float, default=2.2, help="Макс. пауза между запросами (сек)")
@@ -136,24 +199,28 @@ def main():
         f"{' — тест: ' + search_filter if search_filter else ''}..."
     )
 
-    # 1. Загружаем sitemap.xml ОДИН раз (с мягкими повторами)
-    sm_cnt = 0
-    for attempt in range(3):
-        if attempt > 0:
-            wait_s = 10 * attempt
-            print(f"   ⏳ Повтор загрузки sitemap.xml через {wait_s} сек...")
-            time.sleep(wait_s)
-        sm_cnt = up.load_allureparfum_sitemap_index()
-        if up.ALLURE_SITEMAP_READY:
-            break
+    # 1. Загружаем sitemap.xml с диагностикой кодов ответа
+    sm_cnt, sm_code = load_allure_sitemap_verbose()
+    known_urls_only_mode = False
 
     if up.ALLURE_SITEMAP_READY:
         print(f"🗺️ [{STORE_NAME}] sitemap.xml загружен: {sm_cnt} карточек товаров.")
     else:
-        print(f"⚠️ [{STORE_NAME}] sitemap.xml не удалось загрузить (получено {sm_cnt} ссылок).")
+        print(f"⚠️ [{STORE_NAME}] sitemap.xml не загрузился (HTTP {sm_code}, ссылок: {sm_cnt}).")
         if not search_filter:
-            print(f"🛡️ [{STORE_NAME}] В полном режиме без sitemap.xml останавливаемся, чтобы не бить сайт вслепую и не трогать старые цены.")
-            return
+            # Проверяем 1 реальную карточку товара, чтобы понять: заблокирован весь релей (503) или просто нет sitemap.xml (404/403)!
+            time.sleep(2.0)
+            p_code, _, p_html = up._fetch_allure_page_via_relay_get(PROBE_URL, timeout_sec=25.0)
+            print(f"🧪 [{STORE_NAME}] Пробный запрос карточки {PROBE_URL} -> HTTP {p_code} ({len(p_html)} симв.)")
+            if p_code == 200 and p_html and not p_html.startswith("__ERR__:"):
+                print(f"✅ [{STORE_NAME}] Карточки товаров открываются! Переходим в режим обновления известных URL из БД.")
+                known_urls_only_mode = True
+            else:
+                print(
+                    f"🛡️ [{STORE_NAME}] Сайт отвечает HTTP {p_code} даже на 1 пробный запрос через релей — "
+                    f"останавливаемся, чтобы не тратить время и не трогать старые цены."
+                )
+                return
 
     # 2. Загружаем список ароматов из Supabase
     if search_filter:
@@ -182,7 +249,7 @@ def main():
     existing_by_pid = preload_all_allure_prices()
     print(f"💾 Предзагружено существующих ароматов с ценами [{STORE_NAME}]: {len(existing_by_pid)} шт.")
 
-    # 4. В памяти отбираем ТОЛЬКО те ароматы, которые реально есть в sitemap.xml (или в базе по известной ссылке)
+    # 4. Отбираем карточки для проверки
     tasks: list[tuple[dict, list[str]]] = []
     removed_from_sitemap_pids: list[tuple[str, int]] = []
 
@@ -199,10 +266,10 @@ def main():
         if up.ALLURE_SITEMAP_READY:
             sm_matches = up.lookup_allureparfum_sitemap_urls(brand, title, direct_urls)
             cand_urls = [u for u, _ in sm_matches]
-        else:
+        elif search_filter:
             cand_urls = direct_urls[:3]
 
-        # Если у аромата уже есть валидная известная ссылка в БД и она есть в sitemap — ставим её первой
+        # Известную валидную ссылку из БД ставим первой
         for r in existing_by_pid.get(pid, []):
             su = (r.get("store_url") or "").strip().split("?", 1)[0]
             if su.startswith("http") and "allureparfum.ru/" in su.lower():
@@ -216,13 +283,14 @@ def main():
         elif up.ALLURE_SITEMAP_READY and pid in existing_by_pid:
             removed_from_sitemap_pids.append((pid, int(p.get("price") or 0)))
 
+    mode_lbl = "известных URL из БД" if known_urls_only_mode else "sitemap.xml"
     print(
-        f"🎯 Отобрано для проверки на сайте: {len(tasks)} из {len(perfumes)} ароматов "
+        f"🎯 Отобрано для проверки ({mode_lbl}): {len(tasks)} из {len(perfumes)} ароматов "
         f"(исчезли из sitemap: {len(removed_from_sitemap_pids)} шт.)\n"
     )
 
     # 5. Удаляем старые цены у ароматов, которые пропали из официального sitemap.xml
-    if removed_from_sitemap_pids and not search_filter:
+    if removed_from_sitemap_pids and not search_filter and up.ALLURE_SITEMAP_READY:
         del_pids = [pid for pid, _ in removed_from_sitemap_pids]
         for i in range(0, len(del_pids), 30):
             chunk = del_pids[i : i + 30]
@@ -272,7 +340,6 @@ def main():
         else:
             not_found_cnt += 1
 
-        # Сравниваем с уже сохранёнными строками AllureParfum (0 лишних запросов, если цены не поменялись!)
         old_rows = existing_by_pid.get(pid, [])
         old_sig = sorted(
             (str(r.get("volume") or "").strip(), int(r.get("price") or 0), str(r.get("store_url") or "").strip())
