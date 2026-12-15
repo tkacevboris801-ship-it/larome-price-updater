@@ -1,15 +1,41 @@
 import argparse
+import gzip
 import os
 import random
 import re
+import ssl
 import sys
 import time
+import urllib.request
 from bs4 import BeautifulSoup
 
 import update_prices as up
 
 STORE_NAME = "AllureParfum"
-PROBE_URL = "https://allureparfum.ru/katalog/uniseks-parfyumeriya/mancera/eternal-wood.html"
+PROBE_URL = "https://allureparfum.ru/katalog/uniseks-parfyumeriya/mancera/mancera-eternal-wood.html"
+
+
+def _fetch_direct_xml(url: str, timeout_sec: float = 25.0) -> tuple[int, str]:
+    """Прямая загрузка большого XML (если Yandex Relay упёрся в лимит ответа 3.5 МБ)."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "application/xml,text/xml,*/*;q=0.8",
+            "Accept-Encoding": "gzip",
+        },
+    )
+    ssl_ctx = ssl.create_default_context()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec, context=ssl_ctx) as resp:
+            raw = resp.read()
+            if resp.headers.get("Content-Encoding") == "gzip" or raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            return int(resp.status), raw.decode("utf-8", errors="ignore")
+    except urllib.error.HTTPError as e:
+        return int(e.code), ""
+    except Exception as e:
+        return 0, f"__ERR__:{str(e)[:120]}"
 
 
 def preload_all_allure_prices() -> dict[str, list[dict]]:
@@ -63,7 +89,7 @@ def sync_perfume_min_price(perfume_id: str, old_price: int) -> int:
 
 def load_allure_sitemap_verbose() -> tuple[int, int]:
     """
-    Загружает sitemap AllureParfum (проверяя robots.txt и sitemap.xml) с подробным логом HTTP-кодов.
+    Загружает sitemap AllureParfum (через Yandex Relay, а большие дочерние XML >3.5 МБ — напрямую с gzip).
     Возвращает (кол-во_ссылок, последний_http_код).
     """
     up.ALLURE_SITEMAP_READY = False
@@ -71,7 +97,6 @@ def load_allure_sitemap_verbose() -> tuple[int, int]:
     up.ALLURE_SITEMAP_BY_BRAND.clear()
 
     sitemap_candidates: list[str] = []
-    # 1. Пробуем robots.txt — там часто указан точный путь до sitemap
     st_rob, _, rob_txt = up._fetch_allure_page_via_relay_get("https://allureparfum.ru/robots.txt", timeout_sec=20.0)
     print(f"🔎 [{STORE_NAME}] robots.txt -> HTTP {st_rob} ({len(rob_txt)} симв.)")
     if st_rob == 200 and rob_txt and not rob_txt.startswith("__ERR__:"):
@@ -88,7 +113,7 @@ def load_allure_sitemap_verbose() -> tuple[int, int]:
     root_xml = ""
     chosen_u = ""
     for sm_url in sitemap_candidates:
-        time.sleep(1.5)
+        time.sleep(1.2)
         st, _, body = up._fetch_allure_page_via_relay_get(sm_url, timeout_sec=25.0)
         last_code = st
         preview = body[:120].replace("\n", " ") if body else ""
@@ -107,13 +132,25 @@ def load_allure_sitemap_verbose() -> tuple[int, int]:
             key=lambda u: (0 if any(k in u.lower() for k in ("iblock", "katalog", "catalog", "product", "goods")) else 1, u)
         )
         print(f"   📂 Найдено дочерних sitemap в {chosen_u}: {len(child_sitemaps)} шт.")
-        for sm_u in child_sitemaps[:12]:
-            time.sleep(1.2)
+        for sm_u in child_sitemaps[:15]:
+            time.sleep(1.0)
+            before_cnt = len(up.ALLURE_SITEMAP_URLS)
             st_c, _, sub_xml = up._fetch_allure_page_via_relay_get(sm_u, timeout_sec=25.0)
             if st_c == 200 and sub_xml and not sub_xml.startswith("__ERR__:"):
                 up._index_allure_sitemap_urls(sub_xml)
+                added = len(up.ALLURE_SITEMAP_URLS) - before_cnt
+                if added > 0:
+                    print(f"   ✅ {sm_u} (релей) -> +{added} товаров")
             else:
-                print(f"   ⚠️ Дочерний {sm_u} -> HTTP {st_c}")
+                # Если релей упёрся в лимит 3.5 МБ (HTTP 0), пробуем скачать большой XML напрямую с gzip!
+                st_d, dir_xml = _fetch_direct_xml(sm_u, timeout_sec=30.0)
+                if st_d == 200 and dir_xml and "<urlset" in dir_xml.lower():
+                    up._index_allure_sitemap_urls(dir_xml)
+                    added = len(up.ALLURE_SITEMAP_URLS) - before_cnt
+                    print(f"   ✅ {sm_u} (напрямую gzip, {len(dir_xml)//1024} КБ) -> +{added} товаров")
+                else:
+                    err_hint = sub_xml[:80] if sub_xml.startswith("__ERR__:") else f"direct HTTP {st_d}"
+                    print(f"   ⚠️ Дочерний {sm_u} -> релей HTTP {st_c}, {err_hint}")
     else:
         up._index_allure_sitemap_urls(root_xml)
 
@@ -199,7 +236,7 @@ def main():
         f"{' — тест: ' + search_filter if search_filter else ''}..."
     )
 
-    # 1. Загружаем sitemap.xml с диагностикой кодов ответа
+    # 1. Загружаем sitemap.xml с диагностикой и прямой догрузкой больших дочерних XML
     sm_cnt, sm_code = load_allure_sitemap_verbose()
     known_urls_only_mode = False
 
@@ -208,12 +245,12 @@ def main():
     else:
         print(f"⚠️ [{STORE_NAME}] sitemap.xml не загрузился (HTTP {sm_code}, ссылок: {sm_cnt}).")
         if not search_filter:
-            # Проверяем 1 реальную карточку товара, чтобы понять: заблокирован весь релей (503) или просто нет sitemap.xml (404/403)!
-            time.sleep(2.0)
+            time.sleep(1.5)
             p_code, _, p_html = up._fetch_allure_page_via_relay_get(PROBE_URL, timeout_sec=25.0)
             print(f"🧪 [{STORE_NAME}] Пробный запрос карточки {PROBE_URL} -> HTTP {p_code} ({len(p_html)} симв.)")
-            if p_code == 200 and p_html and not p_html.startswith("__ERR__:"):
-                print(f"✅ [{STORE_NAME}] Карточки товаров открываются! Переходим в режим обновления известных URL из БД.")
+            # Любой реальный ответ сайта (200 или 404 с полноценным HTML > 30 КБ) означает, что релей НЕ заблокирован!
+            if (p_code == 200 or (p_code == 404 and len(p_html) > 30000)) and not p_html.startswith("__ERR__:"):
+                print(f"✅ [{STORE_NAME}] Сайт отвечает без антибота! Переходим в режим обновления известных URL из БД.")
                 known_urls_only_mode = True
             else:
                 print(
