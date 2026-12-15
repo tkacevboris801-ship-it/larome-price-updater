@@ -253,22 +253,36 @@ def main():
     except Exception:
         pass
 
-    parser = argparse.ArgumentParser(description="Тихая однопоточная синхронизация цен AllureParfum")
+    parser = argparse.ArgumentParser(description="Тихая синхронизация цен AllureParfum через sitemap.xml")
     parser.add_argument("query", nargs="*", help="Быстрый тест 1 аромата (например: Mancera Eternal Wood)")
-    parser.add_argument("--pause-min", type=float, default=1.4, help="Мин. пауза между запросами (сек)")
-    parser.add_argument("--pause-max", type=float, default=2.2, help="Макс. пауза между запросами (сек)")
+    parser.add_argument("--shard", type=int, default=0, help="Индекс шарда (0..total-shards-1)")
+    parser.add_argument("--total-shards", type=int, default=1, help="Общее число шардов")
+    parser.add_argument("--pause-min", type=float, default=0.45, help="Мин. пауза между запросами (сек)")
+    parser.add_argument("--pause-max", type=float, default=0.85, help="Макс. пауза между запросами (сек)")
     args = parser.parse_args()
 
     search_filter = " ".join(args.query).strip()
+    shard_idx = max(0, args.shard)
+    total_shards = max(1, args.total_shards)
+    if search_filter or shard_idx >= total_shards:
+        shard_idx = 0
+        total_shards = 1
+    shard_lbl = f" шард {shard_idx + 1}/{total_shards}" if total_shards > 1 else ""
+
     up.ACTIVE_RU_RELAY_URL = (
         os.environ.get("RU_RELAY_URL") or "https://functions.yandexcloud.net/d4ei70rrv3jioggqbpde"
     ).strip()
     up.ACTIVE_RU_RELAY_TOKEN = (os.environ.get("RU_RELAY_TOKEN") or "sillage_ru_2026").strip()
 
     print(
-        f"🌸 ЗАПУСК ТИХОЙ СИНХРОНИЗАЦИИ [{STORE_NAME}] (1 поток, без Playwright)"
+        f"🌸 ЗАПУСК ТИХОЙ СИНХРОНИЗАЦИИ [{STORE_NAME}{shard_lbl}] (без Playwright)"
         f"{' — тест: ' + search_filter if search_filter else ''}..."
     )
+
+    # Небольшой разброс старта между шардами, чтобы не дёргать sitemap.xml в одну секунду
+    if total_shards > 1 and (shard_idx % 3) > 0:
+        stagger = (shard_idx % 3) * 5.0 + random.uniform(1.0, 3.0)
+        time.sleep(stagger)
 
     # 1. Загружаем sitemap.xml с диагностикой и прямой догрузкой больших дочерних XML
     sm_cnt, sm_code = load_allure_sitemap_verbose()
@@ -354,14 +368,18 @@ def main():
         elif up.ALLURE_SITEMAP_READY and pid in existing_by_pid:
             removed_from_sitemap_pids.append((pid, int(p.get("price") or 0)))
 
+    total_matched_all = len(tasks)
+    if total_shards > 1:
+        tasks = [t for i, t in enumerate(tasks) if i % total_shards == shard_idx]
+
     mode_lbl = "известных URL из БД" if known_urls_only_mode else "sitemap.xml"
     print(
-        f"🎯 Отобрано для проверки ({mode_lbl}): {len(tasks)} из {len(perfumes)} ароматов "
-        f"(исчезли из sitemap: {len(removed_from_sitemap_pids)} шт.)\n"
+        f"🎯 Отобрано для проверки ({mode_lbl}{shard_lbl}): {len(tasks)} шт. "
+        f"(всего совпадений: {total_matched_all} из {len(perfumes)}, исчезли из sitemap: {len(removed_from_sitemap_pids)} шт.)\n"
     )
 
-    # 5. Удаляем старые цены у ароматов, которые пропали из официального sitemap.xml
-    if removed_from_sitemap_pids and not search_filter and up.ALLURE_SITEMAP_READY:
+    # 5. Удаляем старые цены у ароматов, которые пропали из официального sitemap.xml (только на шарде #0)
+    if shard_idx == 0 and removed_from_sitemap_pids and not search_filter and up.ALLURE_SITEMAP_READY:
         del_pids = [pid for pid, _ in removed_from_sitemap_pids]
         for i in range(0, len(del_pids), 30):
             chunk = del_pids[i : i + 30]
