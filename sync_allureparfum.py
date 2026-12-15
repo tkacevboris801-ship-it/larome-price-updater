@@ -1,11 +1,14 @@
 import argparse
+import base64
 import gzip
+import json
 import os
 import random
 import re
 import ssl
 import sys
 import time
+import urllib.parse
 import urllib.request
 from bs4 import BeautifulSoup
 
@@ -13,6 +16,39 @@ import update_prices as up
 
 STORE_NAME = "AllureParfum"
 PROBE_URL = "https://allureparfum.ru/katalog/uniseks-parfyumeriya/mancera/mancera-eternal-wood.html"
+
+
+def _fetch_sitemap_locs_via_relay(sm_url: str, timeout_sec: float = 30.0) -> tuple[int, list[str]]:
+    """Запрашивает у sillage-ru-relay сжатый список <loc> (mode=sitemap_locs), обходя лимит 3.5 МБ."""
+    if not up.ACTIVE_RU_RELAY_URL:
+        return 0, []
+    qs = urllib.parse.urlencode({
+        "token": up.ACTIVE_RU_RELAY_TOKEN,
+        "url": sm_url,
+        "mode": "sitemap_locs",
+    })
+    req = urllib.request.Request(
+        f"{up.ACTIVE_RU_RELAY_URL}?{qs}",
+        method="GET",
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "application/json,*/*;q=0.8",
+        },
+    )
+    ssl_ctx = ssl.create_default_context()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec, context=ssl_ctx) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        st = int(data.get("status") or 0)
+        if st == 200 and data.get("locs_gz_b64"):
+            txt = gzip.decompress(base64.b64decode(data["locs_gz_b64"])).decode("utf-8", errors="ignore")
+            return st, [u.strip() for u in txt.splitlines() if u.strip()]
+        if st == 200 and data.get("body_b64"):
+            xml_txt = base64.b64decode(data["body_b64"]).decode("utf-8", errors="ignore")
+            return st, re.findall(r"<loc>\s*(https?://[^<\s]+)\s*</loc>", xml_txt, flags=re.I)
+        return st, []
+    except Exception:
+        return 0, []
 
 
 def _fetch_direct_xml(url: str, timeout_sec: float = 25.0) -> tuple[int, str]:
@@ -133,24 +169,22 @@ def load_allure_sitemap_verbose() -> tuple[int, int]:
         )
         print(f"   📂 Найдено дочерних sitemap в {chosen_u}: {len(child_sitemaps)} шт.")
         for sm_u in child_sitemaps[:15]:
-            time.sleep(1.0)
+            time.sleep(0.8)
             before_cnt = len(up.ALLURE_SITEMAP_URLS)
-            st_c, _, sub_xml = up._fetch_allure_page_via_relay_get(sm_u, timeout_sec=25.0)
-            if st_c == 200 and sub_xml and not sub_xml.startswith("__ERR__:"):
-                up._index_allure_sitemap_urls(sub_xml)
+            st_c, locs = _fetch_sitemap_locs_via_relay(sm_u, timeout_sec=30.0)
+            if st_c == 200 and locs:
+                up._index_allure_sitemap_urls("\n".join(f"<loc>{u}</loc>" for u in locs))
                 added = len(up.ALLURE_SITEMAP_URLS) - before_cnt
                 if added > 0:
-                    print(f"   ✅ {sm_u} (релей) -> +{added} товаров")
+                    print(f"   ✅ {sm_u} (релей sitemap_locs) -> +{added} товаров")
             else:
-                # Если релей упёрся в лимит 3.5 МБ (HTTP 0), пробуем скачать большой XML напрямую с gzip!
                 st_d, dir_xml = _fetch_direct_xml(sm_u, timeout_sec=30.0)
                 if st_d == 200 and dir_xml and "<urlset" in dir_xml.lower():
                     up._index_allure_sitemap_urls(dir_xml)
                     added = len(up.ALLURE_SITEMAP_URLS) - before_cnt
                     print(f"   ✅ {sm_u} (напрямую gzip, {len(dir_xml)//1024} КБ) -> +{added} товаров")
-                else:
-                    err_hint = sub_xml[:80] if sub_xml.startswith("__ERR__:") else f"direct HTTP {st_d}"
-                    print(f"   ⚠️ Дочерний {sm_u} -> релей HTTP {st_c}, {err_hint}")
+                elif st_c != 200:
+                    print(f"   ⚠️ Дочерний {sm_u} -> релей HTTP {st_c}, direct HTTP {st_d}")
     else:
         up._index_allure_sitemap_urls(root_xml)
 
