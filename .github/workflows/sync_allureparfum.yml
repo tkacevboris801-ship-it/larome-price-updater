@@ -1,7 +1,7 @@
 name: Sillage AllureParfum Gentle Sync
 
 on:
-  # Автозапуск по расписанию управляется через Yandex Cloud Timer (например, через день в 09:45 МСК -> workflow_dispatch)
+  # Автозапуск по расписанию управляется через Yandex Cloud Timer (через день в 12:00 МСК -> workflow_dispatch)
   workflow_dispatch:
     inputs:
       search_query:
@@ -14,9 +14,41 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  sync-allureparfum:
+  sync-allureparfum-single:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.search_query != '' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies (no Chromium needed)
+        run: |
+          pip install --upgrade pip
+          pip install beautifulsoup4 supabase
+
+      - name: Run quick single AllureParfum test
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          echo "🎯 Тест AllureParfum по запросу: ${{ github.event.inputs.search_query }}"
+          python -u sync_allureparfum.py "${{ github.event.inputs.search_query }}"
+
+  sync-allureparfum-sharded:
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.search_query == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 210
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
 
     steps:
       - name: Checkout repository
@@ -32,15 +64,10 @@ jobs:
           pip install --upgrade pip
           pip install beautifulsoup4 supabase
 
-      - name: Run gentle 1-thread AllureParfum sync
+      - name: Run gentle AllureParfum sync (shard ${{ matrix.shard }}/6)
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: |
-          if [ -n "${{ github.event.inputs.search_query }}" ]; then
-            echo "🎯 Тест AllureParfum по запросу: ${{ github.event.inputs.search_query }}"
-            python -u sync_allureparfum.py "${{ github.event.inputs.search_query }}"
-          else
-            echo "🌸 Полная тихая 1-поточная синхронизация AllureParfum..."
-            python -u sync_allureparfum.py
-          fi
+          echo "🌸 Тихая синхронизация AllureParfum: шард ${{ matrix.shard }}/6..."
+          python -u sync_allureparfum.py --shard "${{ matrix.shard }}" --total-shards 6
