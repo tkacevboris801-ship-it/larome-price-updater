@@ -92,16 +92,16 @@ def to_ru_fast_cdn_url(raw_url: str) -> str:
     return f"https://i0.wp.com/{clean_no_proto}?w=240&h=240&fit=cover"
 
 
-def parse_fragrantica_notes_directory(html_content: str) -> dict[str, tuple[str, str]]:
+def parse_fragrantica_notes_directory(html_content: str) -> dict[str, tuple[str, str, str]]:
     """
     Разбирает страницу энциклопедии https://www.fragrantica.ru/notes/
     и возвращает словарь:
-      note_key -> (оригинальное русское название, быстрый URL картинки).
+      note_key -> (оригинальное русское название, быстрый URL картинки, URL страницы ноты).
     """
     if not html_content:
         return {}
     soup = BeautifulSoup(html_content, "html.parser")
-    catalog: dict[str, tuple[str, str]] = {}
+    catalog: dict[str, tuple[str, str, str]] = {}
 
     for a in soup.select('a[href*="/notes/"]'):
         href = a.get("href") or ""
@@ -137,8 +137,9 @@ def parse_fragrantica_notes_directory(html_content: str) -> dict[str, tuple[str,
             continue
 
         cdn_url = to_ru_fast_cdn_url(img_src)
+        note_url = urljoin("https://www.fragrantica.ru", href)
         if cdn_url and key not in catalog:
-            catalog[key] = (note_name, cdn_url)
+            catalog[key] = (note_name, cdn_url, note_url)
 
     return catalog
 
@@ -183,7 +184,7 @@ def fetch_all_unique_notes_from_db() -> dict[str, str]:
 
 def resolve_image_for_db_note(
     note_key: str,
-    frag_catalog: dict[str, tuple[str, str]],
+    frag_catalog: dict[str, tuple[str, str, str]],
 ) -> str | None:
     """
     Ищет точную картинку для ноты из БД:
@@ -260,6 +261,127 @@ async def fetch_fragrantica_notes_page_html() -> str:
         return html
 
 
+
+def parse_fragrantica_note_details(html_content: str) -> tuple[str, str]:
+    """Извлекает (группу ноты, индивидуальную характеристику) СТРОГО после слов «Группа:» и «Характеристика:»."""
+    if not html_content:
+        return "", ""
+    soup = BeautifulSoup(html_content, "html.parser")
+    txt = soup.get_text("\n", strip=True)
+
+    # Группа (учитываем возможный перенос строки между «Группа:» и значением в разных тегах)
+    note_group = ""
+    m_grp = re.search(r"(?i)Группа\s*:\s*(?:\n\s*)?([^\n]{2,80})", txt)
+    if m_grp:
+        raw_grp = re.sub(r"\s+", " ", m_grp.group(1)).strip(" .,:;-—")
+        if raw_grp and not re.search(r"(?i)самые\s+популярные|показать\s+все|результаты", raw_grp):
+            note_group = raw_grp[0].upper() + raw_grp[1:].lower()
+
+    # Характеристика — СТРОГО после слова «Характеристика:», с защитой от UI-строк Fragrantica
+    description = ""
+    m_desc = re.search(r"(?i)Характеристика\s*:\s*(?:\n\s*)?([^\n]{8,420})", txt)
+    if m_desc:
+        cand = re.sub(r"\s+", " ", m_desc.group(1)).strip()
+        if not re.search(r"(?i)самые\s+популярные\s+духи|показать\s+все\s+духи|результаты|энциклопедия\s+ароматов", cand):
+            description = cand
+
+    return note_group, description
+
+
+def fetch_existing_note_descriptions() -> dict[str, tuple[str, str]]:
+    """Загружает уже заполненные описания нот из Supabase, чтобы не перекачивать их повторно."""
+    existing: dict[str, tuple[str, str]] = {}
+    try:
+        offset = 0
+        while True:
+            res = (
+                supabase.table("note_images")
+                .select("note_key,note_group,description")
+                .range(offset, offset + 999)
+                .execute()
+            )
+            batch = res.data or []
+            if not batch:
+                break
+            for row in batch:
+                k = str(row.get("note_key") or "").strip()
+                d = str(row.get("description") or "").strip()
+                g = str(row.get("note_group") or "").strip()
+                if k and (d or g):
+                    existing[k] = (g, d)
+            if len(batch) < 1000:
+                break
+            offset += 1000
+    except Exception:
+        pass
+    return existing
+
+
+async def fetch_missing_note_descriptions(
+    frag_catalog: dict[str, tuple[str, str, str]],
+    existing_descs: dict[str, tuple[str, str]],
+    max_notes: int = 250,
+) -> dict[str, tuple[str, str]]:
+    """Аккуратно догружает индивидуальные описания (Группа + Характеристика) для нот без описания."""
+    targets = [
+        (k, info[0], info[2])
+        for k, info in frag_catalog.items()
+        if k not in existing_descs and info[2]
+    ][:max_notes]
+
+    if not targets:
+        print("✅ У всех нот из справочника Fragrantica уже есть индивидуальные описания!")
+        return {}
+
+    print(f"📝 Догружаем индивидуальные описания для {len(targets)} нот с Fragrantica.ru...")
+    fetched: dict[str, tuple[str, str]] = {}
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"],
+        )
+        context = await browser.new_context(
+            locale="ru-RU",
+            viewport={"width": 1366, "height": 900},
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
+        await context.route(
+            "**/*",
+            lambda route: route.abort()
+            if route.request.resource_type in ("image", "media", "font")
+            else route.continue_(),
+        )
+        page = await context.new_page()
+        rate_limited = 0
+        for idx, (k, name, url) in enumerate(targets, start=1):
+            try:
+                resp = await page.goto(url, timeout=18000, wait_until="domcontentloaded")
+                if resp and resp.status == 429:
+                    rate_limited += 1
+                    print(f"⚠️ 429 от Fragrantica на ноте «{name}» — делаем паузу 20 сек...")
+                    if rate_limited >= 4:
+                        print("🛑 Слишком много 429 — сохраняем уже собранные описания и завершаем.")
+                        break
+                    await page.wait_for_timeout(20000)
+                    continue
+                await page.wait_for_timeout(450)
+                html = await page.content()
+                grp, desc = parse_fragrantica_note_details(html)
+                if desc or grp:
+                    fetched[k] = (grp, desc)
+                    if idx % 25 == 0 or idx <= 5:
+                        print(f"  ✓ [{idx}/{len(targets)}] {name}: {grp} — {desc[:70]}...")
+            except Exception as e:
+                print(f"  ⚠️ Пропуск {name}: {e}")
+            await asyncio.sleep(0.55)
+
+        await context.close()
+        await browser.close()
+
+    print(f"📝 Собрано новых описаний нот: {len(fetched)}/{len(targets)}")
+    return fetched
+
 async def main():
     parser = argparse.ArgumentParser(
         description="Автоматическая синхронизация точных картинок всех парфюмерных нот с Fragrantica.ru в Supabase"
@@ -268,6 +390,17 @@ async def main():
         "--force",
         action="store_true",
         help="Перезаписать все существующие записи в таблице note_images",
+    )
+    parser.add_argument(
+        "--with-descriptions",
+        action="store_true",
+        help="Догрузить индивидуальные описания и группы нот со страниц Fragrantica.ru/notes/",
+    )
+    parser.add_argument(
+        "--desc-limit",
+        type=int,
+        default=250,
+        help="Максимум новых описаний нот за один запуск (по умолчанию 250)",
     )
     args = parser.parse_args()
 
@@ -286,7 +419,7 @@ async def main():
     # Сначала добавляем ВСЕ ноты из энциклопедии Fragrantica (чтобы даже будущие новинки уже имели фото!),
     # а затем добираем точные алиасы для всех уникальных формулировок из нашей таблицы perfumes.
     rows_by_key: dict[str, dict] = {}
-    for f_key, (f_name, f_url) in frag_catalog.items():
+    for f_key, (f_name, f_url, _f_note_url) in frag_catalog.items():
         rows_by_key[f_key] = {
             "note_key": f_key,
             "note_name": f_name,
@@ -310,12 +443,26 @@ async def main():
         f"(итого к загрузке в note_images: {len(rows_by_key)} записей)"
     )
 
+    if args.with_descriptions:
+        existing_descs = {} if args.force else fetch_existing_note_descriptions()
+        new_descs = await fetch_missing_note_descriptions(
+            frag_catalog, existing_descs, max_notes=max(1, args.desc_limit)
+        )
+        all_descs = {**existing_descs, **new_descs}
+        for r_key, row in rows_by_key.items():
+            if r_key in all_descs:
+                row["note_group"], row["description"] = all_descs[r_key]
+
     payload = list(rows_by_key.values())
     batch_size = 200
     saved = 0
     for i in range(0, len(payload), batch_size):
         chunk = payload[i : i + batch_size]
-        supabase.table("note_images").upsert(chunk, on_conflict="note_key").execute()
+        try:
+            supabase.table("note_images").upsert(chunk, on_conflict="note_key").execute()
+        except Exception:
+            slim = [{"note_key": c["note_key"], "note_name": c["note_name"], "image_url": c["image_url"]} for c in chunk]
+            supabase.table("note_images").upsert(slim, on_conflict="note_key").execute()
         saved += len(chunk)
 
     print(f"🎉 Готово! В Supabase (таблица note_images) сохранено {saved} точных картинок нот!")
