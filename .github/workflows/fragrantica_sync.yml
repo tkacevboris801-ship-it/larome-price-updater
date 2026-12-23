@@ -13,6 +13,11 @@ on:
         type: boolean
         required: false
         default: false
+      ratings_only:
+        description: 'Обновить ТОЛЬКО оценки с Fragrantica по всей базе (пирамиды и отзывы не трогает)'
+        type: boolean
+        required: false
+        default: false
       batch_size:
         description: 'Ароматов на 1 шард (20 x 750 = 15000 духов, все 20 шардов идут в 1 волну)'
         required: false
@@ -84,7 +89,9 @@ jobs:
           BATCH="${{ github.event.inputs.batch_size || '750' }}"
           OFFSET=$(( ${{ matrix.shard }} * BATCH ))
           EXTRA_FLAGS="--only-missing"
-          if [ "${{ github.event.inputs.force_all }}" = "true" ]; then
+          if [ "${{ github.event.inputs.ratings_only }}" = "true" ]; then
+            EXTRA_FLAGS="--ratings-only"
+          elif [ "${{ github.event.inputs.force_all }}" = "true" ]; then
             EXTRA_FLAGS=""
           fi
           echo "🌿 Запуск шарда #${{ matrix.shard }}: offset=$OFFSET, limit=$BATCH $EXTRA_FLAGS"
