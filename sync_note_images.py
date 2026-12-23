@@ -320,31 +320,44 @@ def fetch_existing_note_descriptions() -> dict[str, tuple[str, str]]:
 async def fetch_missing_note_descriptions(
     frag_catalog: dict[str, tuple[str, str, str]],
     existing_descs: dict[str, tuple[str, str]],
+    db_notes: dict[str, str] | None = None,
     max_notes: int = 250,
 ) -> dict[str, tuple[str, str]]:
-    """Аккуратно догружает индивидуальные описания (Группа + Характеристика) для нот без описания."""
-    targets = [
+    """Аккуратно догружает индивидуальные описания (Группа + Характеристика) через xvfb-браузер (headless=False)."""
+    db_keys = set(db_notes.keys()) if db_notes else set()
+    all_missing = [
         (k, info[0], info[2])
         for k, info in frag_catalog.items()
         if k not in existing_descs and info[2]
-    ][:max_notes]
+    ]
+    # В первую очередь обрабатываем ноты, которые реально есть в базе Sillage!
+    all_missing.sort(key=lambda item: (0 if item[0] in db_keys else 1, item[0]))
+    targets = all_missing[:max_notes]
 
     if not targets:
         print("✅ У всех нот из справочника Fragrantica уже есть индивидуальные описания!")
         return {}
 
-    print(f"📝 Догружаем индивидуальные описания для {len(targets)} нот с Fragrantica.ru...")
+    print(f"📝 Догружаем индивидуальные описания для {len(targets)} нот (осталось без описания: {len(all_missing)})...")
     fetched: dict[str, tuple[str, str]] = {}
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"],
+            headless=False,
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--disable-dev-shm-usage",
+                "--no-sandbox",
+                "--disable-gpu",
+            ],
         )
         context = await browser.new_context(
             locale="ru-RU",
             viewport={"width": 1366, "height": 900},
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
+        await context.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
         )
         await context.route(
             "**/*",
@@ -353,33 +366,52 @@ async def fetch_missing_note_descriptions(
             else route.continue_(),
         )
         page = await context.new_page()
-        rate_limited = 0
+        # Прогреваем сессию на главной странице нот
+        try:
+            await page.goto("https://www.fragrantica.ru/notes/", timeout=25000, wait_until="domcontentloaded")
+            await page.wait_for_timeout(1500)
+        except Exception:
+            pass
+
+        blocked_streak = 0
         for idx, (k, name, url) in enumerate(targets, start=1):
             try:
-                resp = await page.goto(url, timeout=18000, wait_until="domcontentloaded")
-                if resp and resp.status == 429:
-                    rate_limited += 1
-                    print(f"⚠️ 429 от Fragrantica на ноте «{name}» — делаем паузу 20 сек...")
-                    if rate_limited >= 4:
-                        print("🛑 Слишком много 429 — сохраняем уже собранные описания и завершаем.")
+                resp = await page.goto(url, timeout=20000, wait_until="domcontentloaded")
+                status = resp.status if resp else 0
+                if status in (403, 429):
+                    blocked_streak += 1
+                    print(f"⚠️ HTTP {status} на ноте «{name}» — пауза 15 сек (серия {blocked_streak})...")
+                    if blocked_streak >= 5:
+                        print("🛑 Fragrantica временно ограничила запросы — сохраняем собранное и завершаем.")
                         break
-                    await page.wait_for_timeout(20000)
+                    await page.wait_for_timeout(15000)
                     continue
-                await page.wait_for_timeout(450)
+                await page.wait_for_timeout(650)
                 html = await page.content()
+                if "just a moment" in html.lower() or "attention required" in html.lower():
+                    blocked_streak += 1
+                    print(f"⚠️ Cloudflare-проверка на ноте «{name}» — пауза 12 сек (серия {blocked_streak})...")
+                    if blocked_streak >= 5:
+                        print("🛑 Cloudflare блокирует серию — сохраняем собранное и завершаем.")
+                        break
+                    await page.wait_for_timeout(12000)
+                    continue
+
+                blocked_streak = 0
                 grp, desc = parse_fragrantica_note_details(html)
                 if desc or grp:
                     fetched[k] = (grp, desc)
-                    if idx % 25 == 0 or idx <= 5:
-                        print(f"  ✓ [{idx}/{len(targets)}] {name}: {grp} — {desc[:70]}...")
+                    if idx % 20 == 0 or idx <= 5:
+                        preview = desc[:70] if desc else "(без характеристики, только группа)"
+                        print(f"  ✓ [{idx}/{len(targets)}] {name}: {grp} — {preview}")
             except Exception as e:
                 print(f"  ⚠️ Пропуск {name}: {e}")
-            await asyncio.sleep(0.55)
+            await asyncio.sleep(0.95)
 
         await context.close()
         await browser.close()
 
-    print(f"📝 Собрано новых описаний нот: {len(fetched)}/{len(targets)}")
+    print(f"📝 Собрано новых описаний нот: {len(fetched)}/{len(targets)} (останется: {max(0, len(all_missing) - len(fetched))})")
     return fetched
 
 async def main():
@@ -446,7 +478,7 @@ async def main():
     if args.with_descriptions:
         existing_descs = {} if args.force else fetch_existing_note_descriptions()
         new_descs = await fetch_missing_note_descriptions(
-            frag_catalog, existing_descs, max_notes=max(1, args.desc_limit)
+            frag_catalog, existing_descs, db_notes=db_notes, max_notes=max(1, args.desc_limit)
         )
         all_descs = {**existing_descs, **new_descs}
         for r_key, row in rows_by_key.items():
