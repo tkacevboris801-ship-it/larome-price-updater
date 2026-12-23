@@ -209,7 +209,7 @@ def resolve_image_for_db_note(
     # Самое длинное вхождение целого слова из каталога Fragrantica
     best_url = None
     best_len = 0
-    for f_key, (_, f_url) in frag_catalog.items():
+    for f_key, (_, f_url, _f_note_url) in frag_catalog.items():
         if len(f_key) >= 4 and f_key in note_key and len(f_key) > best_len:
             best_len = len(f_key)
             best_url = f_url
