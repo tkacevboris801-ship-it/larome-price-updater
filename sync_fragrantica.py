@@ -1182,7 +1182,59 @@ async def find_fragrantica_perfume_url(page, brand: str, title: str) -> str | No
     return None
 
 
-async def fetch_exact_fragrantica_three_tier_pyramid(page, brand: str, title: str) -> dict | None:
+
+def parse_fragrantica_rating_from_html(html_content: str) -> float | None:
+    """Извлекает реальную пользовательскую оценку аромата (1.0..5.0) со страницы Fragrantica.ru."""
+    if not html_content:
+        return None
+    soup = BeautifulSoup(html_content, "html.parser")
+
+    # 1. Микроразметка schema.org (<span itemprop="ratingValue">3.74</span> или <meta itemprop="ratingValue" content="3.74">)
+    for tag in soup.find_all(attrs={"itemprop": "ratingValue"}):
+        raw = (tag.get("content") or tag.get_text(" ", strip=True) or "").strip().replace(",", ".")
+        m = re.search(r"([1-5](?:\.[0-9]{1,2})?)", raw)
+        if m:
+            val = float(m.group(1))
+            if 1.0 <= val <= 5.0:
+                return round(val, 1)
+
+    # 2. JSON-LD ("ratingValue": "3.74" или "ratingValue": 3.74)
+    m_ld = re.search(r'"ratingValue"\s*:\s*"?([1-5](?:[.,][0-9]{1,2})?)"?', html_content)
+    if m_ld:
+        val = float(m_ld.group(1).replace(",", "."))
+        if 1.0 <= val <= 5.0:
+            return round(val, 1)
+
+    # 3. Текстовый блок Fragrantica ("Рейтинг аромата 3.74 из 5" / "Perfume rating 3.74 out of 5")
+    txt = soup.get_text(" ", strip=True)
+    m_txt = re.search(
+        r"(?i)(?:рейтинг\s+аромата|оценка\s+аромата|perfume\s+rating)[^0-9]{0,25}([1-5][.,][0-9]{1,2})\s*(?:из|out\s+of)\s*5",
+        txt,
+    )
+    if m_txt:
+        val = float(m_txt.group(1).replace(",", "."))
+        if 1.0 <= val <= 5.0:
+            return round(val, 1)
+
+    return None
+
+
+def parse_fragrantica_rating_from_snippet(text: str) -> float | None:
+    """Запасное извлечение рейтинга Fragrantica из поискового сниппета."""
+    if not text:
+        return None
+    for pat in (
+        r"(?i)(?:рейтинг|оценка|rating)\s*[:\-]?\s*([1-5][.,][0-9]{1,2})\s*(?:/|из|out\s+of)\s*5",
+        r"([1-5][.,][0-9]{1,2})\s*из\s*5\s*(?:на\s+основе|при|\(|гол)",
+    ):
+        m = re.search(pat, text)
+        if m:
+            val = float(m.group(1).replace(",", "."))
+            if 1.0 <= val <= 5.0:
+                return round(val, 1)
+    return None
+
+async def fetch_exact_fragrantica_three_tier_pyramid(page, brand: str, title: str) -> tuple[dict | None, float | None]:
     """
     Гарантированно извлекает ТОЧНУЮ 3-уровневую пирамиду 1-в-1 с Fragrantica.ru:
     1) Напрямую со страницы карточки https://www.fragrantica.ru/perfume/... (#pyramid + официальное описание);
@@ -1203,8 +1255,9 @@ async def fetch_exact_fragrantica_three_tier_pyramid(page, brand: str, title: st
                     await page.wait_for_timeout(1100)
                     frag_html = await page.content()
                     direct_pyr = parse_fragrantica_pyramid_from_html(frag_html)
-                    if direct_pyr:
-                        return direct_pyr
+                    direct_rating = parse_fragrantica_rating_from_html(frag_html)
+                    if direct_pyr or direct_rating is not None:
+                        return direct_pyr, direct_rating
         except Exception:
             pass
 
@@ -1217,7 +1270,7 @@ async def fetch_exact_fragrantica_three_tier_pyramid(page, brand: str, title: st
     )
     clean_t = re.sub(r"\s+", " ", clean_t).strip()
     if not clean_t:
-        return None
+        return None, None
 
     def _split_frag_notes(raw_chunk: str) -> list[str]:
         cleaned = re.sub(r"\([^)]*\)", "", raw_chunk or "")
@@ -1265,14 +1318,16 @@ async def fetch_exact_fragrantica_three_tier_pyramid(page, brand: str, title: st
                     heart_l = _split_frag_notes(m_fr.group(2))
                     base_l = _split_frag_notes(m_fr.group(3))
                     if top_l and (heart_l or base_l):
+                        snip_ctx = s_txt[max(0, m_fr.start() - 260) : min(len(s_txt), m_fr.end() + 200)]
+                        snip_rating = parse_fragrantica_rating_from_snippet(snip_ctx)
                         return {
                             "top_notes": top_l[:12],
                             "heart_notes": heart_l[:12],
                             "base_notes": base_l[:12],
-                        }
+                        }, snip_rating
             except Exception:
                 continue
-    return None
+    return None, None
 
 def parse_aromo_pyramid_and_reviews(html_content: str) -> tuple[dict | None, list[dict]]:
     """
@@ -1552,35 +1607,46 @@ def save_fragrantica_data_safely(
     perfume_id: str,
     pyramid: dict | None,
     new_reviews: list[dict],
-) -> tuple[bool, int]:
-    safe_db(
-        supabase.table("perfume_prices")
-        .delete()
-        .eq("perfume_id", perfume_id)
-        .eq("volume", "REVIEW")
-        .neq("store_name", "fragrantica")
-    )
+    rating: float | None = None,
+    ratings_only: bool = False,
+) -> tuple[bool, int, bool]:
+    if not ratings_only:
+        safe_db(
+            supabase.table("perfume_prices")
+            .delete()
+            .eq("perfume_id", perfume_id)
+            .eq("volume", "REVIEW")
+            .neq("store_name", "fragrantica")
+        )
 
     updated_pyramid = False
-    if pyramid and (
+    updated_rating = False
+    update_payload: dict = {}
+
+    if not ratings_only and pyramid and (
         pyramid.get("top_notes")
         or pyramid.get("heart_notes")
         or pyramid.get("base_notes")
     ):
+        update_payload["top_notes"] = pyramid.get("top_notes") or []
+        update_payload["heart_notes"] = pyramid.get("heart_notes") or []
+        update_payload["base_notes"] = pyramid.get("base_notes") or []
+
+    if rating is not None and 1.0 <= float(rating) <= 5.0:
+        update_payload["rating"] = round(float(rating), 1)
+
+    if update_payload:
         res_up = safe_db(
             supabase.table("perfumes")
-            .update({
-                "top_notes": pyramid.get("top_notes") or [],
-                "heart_notes": pyramid.get("heart_notes") or [],
-                "base_notes": pyramid.get("base_notes") or [],
-            })
+            .update(update_payload)
             .eq("id", perfume_id)
         )
         if res_up is not None:
-            updated_pyramid = True
+            updated_pyramid = "top_notes" in update_payload
+            updated_rating = "rating" in update_payload
 
-    if not new_reviews:
-        return updated_pyramid, 0
+    if ratings_only or not new_reviews:
+        return updated_pyramid, 0, updated_rating
 
     # Очищаем предыдущие внешние отзывы Fragrantica именно для этого аромата перед записью свежих
     # (чтобы исправленные карточки гарантированно заменили случайно попавшие чужие отзывы, не трогая отзывы пользователей Sillage!)
@@ -1671,7 +1737,7 @@ def save_fragrantica_data_safely(
     if review_rows_to_add:
         safe_db(supabase.table("perfume_reviews").insert(review_rows_to_add))
 
-    return updated_pyramid, added_reviews_count
+    return updated_pyramid, added_reviews, updated_rating_count
 
 
 # =====================================================================
@@ -1737,7 +1803,7 @@ def has_complete_three_tier_pyramid(perf: dict) -> bool:
     return isinstance(t, list) and isinstance(h, list) and isinstance(b, list) and len(t) > 0 and len(h) > 0 and len(b) > 0
 
 
-async def sync_worker(worker_id: int, queue: asyncio.Queue, context, total_count: int):
+async def sync_worker(worker_id: int, queue: asyncio.Queue, context, total_count: int, ratings_only: bool = False):
     page = await context.new_page()
     processed_since_recycle = 0
 
@@ -1771,29 +1837,32 @@ async def sync_worker(worker_id: int, queue: asyncio.Queue, context, total_count
 
         try:
             pyramid = None
+            frag_rating: float | None = None
             reviews: list[dict] = []
             pyr_source = "нет"
+            enc_url = None
 
-            # 1. ПРИОРИТЕТ #1: точная 3-уровневая пирамида 1-в-1 с Fragrantica.ru (жёсткий таймаут 30 сек)
+            # 1. ПРИОРИТЕТ #1: точная 3-уровневая пирамида + реальный рейтинг с Fragrantica.ru (жёсткий таймаут 30 сек)
             try:
-                exact_frag_pyr = await asyncio.wait_for(
+                exact_frag_pyr, frag_rating = await asyncio.wait_for(
                     fetch_exact_fragrantica_three_tier_pyramid(page, brand, title),
                     timeout=30.0,
                 )
             except asyncio.TimeoutError:
-                exact_frag_pyr = None
+                exact_frag_pyr, frag_rating = None, None
             if exact_frag_pyr:
                 pyramid = exact_frag_pyr
                 pyr_source = "Fragrantica"
 
-            # 2. Aromo.ru: забираем отзывы + фолбэк пирамиды (жёсткий таймаут 25 сек)
-            try:
-                enc_url = await asyncio.wait_for(
-                    find_encyclopedia_perfume_url(page, brand, title),
-                    timeout=25.0,
-                )
-            except asyncio.TimeoutError:
-                enc_url = None
+            # 2. Aromo.ru: забираем отзывы + фолбэк пирамиды (пропускаем в режиме --ratings-only)
+            if not ratings_only:
+                try:
+                    enc_url = await asyncio.wait_for(
+                        find_encyclopedia_perfume_url(page, brand, title),
+                        timeout=25.0,
+                    )
+                except asyncio.TimeoutError:
+                    enc_url = None
             if enc_url:
                 if page.url.split("?")[0] != enc_url.split("?")[0]:
                     await page.goto(enc_url, timeout=25000, wait_until="domcontentloaded")
@@ -1828,13 +1897,15 @@ async def sync_worker(worker_id: int, queue: asyncio.Queue, context, total_count
                     pyramid = aromo_pyr
                     pyr_source = "Aromo"
 
-            if not pyramid and not reviews:
-                print(f"⚪ [{idx}/{total_count}] {brand} — {title}: карточка не найдена")
+            if (ratings_only and frag_rating is None) or (not ratings_only and not pyramid and not reviews and frag_rating is None):
+                print(f"⚪ [{idx}/{total_count}] {brand} — {title}: данные не найдены")
                 queue.task_done()
                 await asyncio.sleep(random.uniform(0.3, 0.7))
                 continue
 
-            up_pyr, added_revs = save_fragrantica_data_safely(pid, pyramid, reviews)
+            up_pyr, added_revs, up_rating = save_fragrantica_data_safely(
+                pid, pyramid, reviews, rating=frag_rating, ratings_only=ratings_only
+            )
 
             notes_summary = "без изменений"
             if up_pyr and pyramid:
@@ -1843,9 +1914,10 @@ async def sync_worker(worker_id: int, queue: asyncio.Queue, context, total_count
                 b_cnt = len(pyramid.get("base_notes") or [])
                 notes_summary = f"{pyr_source} | Верх: {t_cnt}, Сердце: {h_cnt}, База: {b_cnt}"
 
+            rating_summary = f"★ {frag_rating:.1f}" if (up_rating and frag_rating is not None) else "без изменений"
             print(
                 f"✅ [{idx}/{total_count}] {brand} — {title} -> "
-                f"Пирамида ({notes_summary}) | Отзывов: {len(reviews)} (+{added_revs}) | URL: {enc_url or 'Fragrantica'}"
+                f"Рейтинг: {rating_summary} | Пирамида ({notes_summary}) | Отзывов: {len(reviews)} (+{added_revs}) | URL: {enc_url or 'Fragrantica'}"
             )
             if total_count <= 5 and pyramid:
                 print(f"   🔺 Верх: {', '.join(pyramid.get('top_notes') or [])}")
@@ -1876,9 +1948,10 @@ async def main():
     parser.add_argument("--headless", action="store_true", help="Фоновый режим браузера")
     parser.add_argument("--proxy", type=str, default="", help="Российский прокси (RU_PROXY)")
     parser.add_argument("--only-missing", action="store_true", help="Обрабатывать только ароматы без готовой 3-уровневой пирамиды (в 10x быстрее)")
+    parser.add_argument("--ratings-only", action="store_true", help="Обновить ТОЛЬКО реальные оценки с Fragrantica.ru (не трогая пирамиды и отзывы)")
     args = parser.parse_args()
 
-    if args.offset == 0:
+    if args.offset == 0 and not args.ratings_only:
         purge_old_store_reviews_from_db()
 
     batch_limit = args.batch if args.batch > 0 else args.limit
@@ -1900,7 +1973,7 @@ async def main():
         print("ℹ️ Нет ароматов в этом диапазоне.")
         return
 
-    if args.only_missing and not search_q:
+    if args.only_missing and not args.ratings_only and not search_q:
         total_before = len(perfumes)
         perfumes = [p for p in perfumes if not has_complete_three_tier_pyramid(p)]
         skipped = total_before - len(perfumes)
@@ -1963,7 +2036,7 @@ async def main():
 
         active_workers = min(workers_cnt, max(1, len(perfumes)))
         tasks = [
-            asyncio.create_task(sync_worker(i, queue, context, len(perfumes)))
+            asyncio.create_task(sync_worker(i, queue, context, len(perfumes), ratings_only=args.ratings_only))
             for i in range(active_workers)
         ]
         await asyncio.gather(*tasks, return_exceptions=True)
