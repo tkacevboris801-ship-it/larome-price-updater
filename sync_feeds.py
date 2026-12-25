@@ -1,3 +1,4 @@
+```python
 import argparse
 import asyncio
 import gzip
@@ -228,6 +229,9 @@ BRAND_CANONICAL_ALIASES = {
     "amouage": "amouage",
     "bdkparfums": "bdkparfums",
     "bdk": "bdkparfums",
+    "xerjoffcasamorati": "xerjoff",
+    "xerjoffcasamorati1888": "xerjoff",
+    "xerjoff": "xerjoff",
 }
 
 STOP_WORDS = (
@@ -261,7 +265,24 @@ SERVICE_WORDS = {
 OPTIONAL_COLLECTION_WORDS = {
     "replica", "atelier", "des", "fleurs", "aqua", "allegoria",
     "armani", "prive", "private", "blend", "les", "exclusifs", "par",
+    "liquors", "shooting", "stars", "join", "club", "collection",
 }
+
+# Безопасные служебные/маркетинговые слова, которые магазины часто дописывают в <name>/<model>,
+# и которые НЕ являются названием другого аромата или фланкера.
+OFFER_EXTRA_IGNORE_WORDS = (
+    SERVICE_WORDS
+    | OPTIONAL_COLLECTION_WORDS
+    | {
+        "parfums", "perfume", "perfumes", "fragrance", "fragrances", "beauty",
+        "cosmetics", "maison", "milano", "italy", "france", "new", "york",
+        "vapo", "vaporizer", "bottle", "flacon", "scent", "original", "edition",
+        "for", "her", "him", "la", "le", "du", "un", "une", "in", "at", "to",
+        "with", "from", "au", "aux", "et", "en", "sur", "sous", "no", "num",
+        "парфюм", "аромат", "спрей", "флакон", "оригинал", "новинка", "женские",
+        "мужские", "него", "нее", "коллекция", "объем", "выпуск", "лимитированная",
+    }
+)
 
 FLANKER_MARKERS = (
     "noir de noir", "pour femme", "pour homme", "anthracite", "on the rocks", "l'eau", "leau",
@@ -827,12 +848,16 @@ def build_perfume_index(perfumes: list[dict]) -> dict[str, list[dict]]:
             continue
         t_norm = normalize_text(title)
         t_words = t_norm.split()
+        b_words = set(normalize_text(brand).split())
         eau_prefix = f"eau {t_words[1]}" if len(t_words) >= 2 and t_words[0] == "eau" and t_words[1] not in ("de", "d", "du", "des") else ""
         entry = {
             "id": str(p["id"]),
             "brand": brand,
+            "brand_words": b_words,
             "title": title,
             "title_norm": t_norm,
+            "title_words_set": set(t_words),
+            "has_cyrillic_title": any(re.search(r"[а-я]", w) for w in core_tokens),
             "eau_prefix": eau_prefix,
             "core_tokens": core_tokens,
             "token_counts": Counter(core_tokens),
@@ -852,6 +877,84 @@ def build_perfume_index(perfumes: list[dict]) -> dict[str, list[dict]]:
             e["sibling_concs"] = fam_concs[(e["eau_prefix"], tuple(sorted(e["core_tokens"])))]
 
     return by_brand
+
+
+def _extract_offer_title_tokens_for_strict_check(offer: dict) -> list[str]:
+    """
+    Извлекает очищенные токены из названия/модели оффера (без объёмов вроде '30 мл' / '3.4 fl.oz'),
+    чтобы обнаруживать лишние слова-фланкеры или другие ароматы той же линейки
+    (например, 'Casamorati 1888 Lira' != 'Casamorati 1888', 'Molecule 01 + Iris' != 'Molecule 01').
+    """
+    raw = f"{offer.get('name') or ''} {offer.get('model') or ''}".strip()
+    if not raw:
+        raw = offer.get("full_label") or ""
+    # Сначала вырезаем явные объёмы и веса (30 мл, 100ml, 3.4 fl. oz, 50 g), чтобы цифры объёма не мешали
+    cleaned = re.sub(
+        r"(?:^|[^\d])\d{1,3}(?:[.,]\d)?\s*[-_]?\s*(?:мл|ml|fl\.?\s*oz|oz|g|г|гр)\b",
+        " ",
+        strip_accents(raw).lower(),
+        flags=re.I,
+    )
+    return normalize_text(cleaned).split()
+
+
+def _has_extra_flanker_or_sibling_tokens(
+    offer: dict,
+    offer_title_tokens: list[str],
+    vendor_words: set[str],
+    p: dict,
+) -> bool:
+    """
+    Возвращает True, если в названии товара из магазина есть лишние значимые слова или числа
+    (например, 'Lira', 'Italica', 'Dama', 'Bianca', 'Mefisto', 'Iris', 'Overdose', '02'),
+    которых нет в названии карточки p в нашей БД.
+    """
+    allowed_words = (
+        p["title_words_set"]
+        | set(p["core_tokens"])
+        | p["brand_words"]
+        | vendor_words
+        | OFFER_EXTRA_IGNORE_WORDS
+    )
+
+    # Извлечённый объём оффера (например "30" или "100"), на случай если в названии он стоял без "мл"
+    vol_num_tokens: set[str] = set()
+    m_vol = re.search(r"(\d+(?:\.\d+)?)", str(offer.get("volume") or ""))
+    if m_vol:
+        v_raw = m_vol.group(1)
+        vol_num_tokens.add(v_raw)
+        if v_raw.endswith(".0"):
+            vol_num_tokens.add(v_raw[:-2])
+
+    for tok in offer_title_tokens:
+        if tok in allowed_words or tok in vol_num_tokens:
+            continue
+        # Игнорируем годы выпуска 1950..2029 (но НЕ 1888 / 1861 / 540 / 01 / 02!)
+        if re.fullmatch(r"(?:19[5-9]\d|20[0-2]\d)", tok):
+            continue
+        # Если токен — префиксное совпадение с 4+ символьным core_token (как в шаге 1)
+        if any(
+            len(tt) >= 4 and (tok.startswith(tt) and len(tok) <= len(tt) + 2)
+            for tt in p["core_tokens"]
+        ):
+            continue
+        # Если токен является склеенным брендом (например 'tomford' / 'bykilian')
+        if canonical_brand_slug(tok) == canonical_brand_slug(p["brand"]):
+            continue
+
+        # 1. Любое лишнее число (например '02' в 'Molecule 02', '19' в 'No 19', '2' в 'Red Tobacco 2')
+        if re.fullmatch(r"\d+", tok):
+            return True
+
+        # 2. Любое лишнее латинское слово длиной >= 2 символов (например 'lira', 'italica', 'mefisto', 'iris', 'blush')
+        if re.fullmatch(r"[a-z]{2,}", tok):
+            return True
+
+        # 3. Для кириллических ароматов проверяем также лишние значимые кириллические слова длиной >= 3
+        if p["has_cyrillic_title"] and re.fullmatch(r"[а-я]{3,}", tok):
+            return True
+
+    return False
 
 
 def match_offer_to_perfumes(offer: dict, brand_index: dict[str, list[dict]]) -> list[str]:
@@ -889,12 +992,13 @@ def match_offer_to_perfumes(offer: dict, brand_index: dict[str, list[dict]]) -> 
         return []
 
     cand_norm = normalize_text(f"{full_label} {url_str}")
-    cand_text_words = normalize_text(full_label).split()
     cand_url_words = normalize_text(url_str).split()
     cand_words = set(cand_norm.split())
     cand_conc = extract_concentration_group(f"{full_label} {url_str}")
+    offer_title_tokens = _extract_offer_title_tokens_for_strict_check(offer)
+    vendor_words = set(normalize_text(vendor).split())
 
-    matched_ids: list[str] = []
+    matched_entries: list[dict] = []
     for p in candidate_perfumes:
         # 1. Все ключевые слова названия обязаны быть в товаре
         ok_tokens = True
@@ -947,6 +1051,12 @@ def match_offer_to_perfumes(offer: dict, brand_index: dict[str, list[dict]]) -> 
         if flanker_mismatch:
             continue
 
+        # 3a. Строгая защита от лишних слов-фланкеров и соседних ароматов линейки
+        #     (например, "Xerjoff Casamorati 1888 Lira" НЕ привяжется к "Xerjoff Casamorati 1888",
+        #      "Molecule 01 + Iris" НЕ привяжется к "Molecule 01"!)
+        if _has_extra_flanker_or_sibling_tokens(offer, offer_title_tokens, vendor_words, p):
+            continue
+
         # 3b. Защита классических линеек с префиксом "Eau <слово>" (например, "Eau Sauvage" != "Sauvage")
         title_words = p["title_norm"].split()
         if len(title_words) >= 2 and title_words[0] == "eau" and title_words[1] not in ("de", "d", "du", "des"):
@@ -972,9 +1082,14 @@ def match_offer_to_perfumes(offer: dict, brand_index: dict[str, list[dict]]) -> 
                 if not (cand_conc == "edp" and sibs == {"edp"}):
                     continue
 
-        matched_ids.append(p["id"])
+        matched_entries.append(p)
 
-    return matched_ids
+    # 5. Если совпало несколько карточек, оставляем только наиболее точные (с максимальным числом совпавших токенов)
+    if len(matched_entries) > 1:
+        max_spec = max(len(e["core_tokens"]) for e in matched_entries)
+        matched_entries = [e for e in matched_entries if len(e["core_tokens"]) == max_spec]
+
+    return [e["id"] for e in matched_entries]
 
 
 
@@ -1791,7 +1906,7 @@ def main():
         total_shards = 1
     shard_txt = f" шард {shard_idx + 1}/{total_shards}" if total_shards > 1 else ""
     scope_txt = f" [{only_store}{shard_txt}]" if (only_store or shard_txt) else ""
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v2.5{scope_txt}{' (тест: ' + search_q + ')' if search_q else ''}...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ ОФИЦИАЛЬНЫХ ФИДОВ v2.6{scope_txt}{' (тест: ' + search_q + ')' if search_q else ''}...")
 
     perfumes = fetch_all_perfumes_from_db(search_query=search_q)
     if not perfumes:
