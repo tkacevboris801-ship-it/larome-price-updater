@@ -397,6 +397,18 @@ def detect_concentration(text: str) -> str:
 
 
 def detect_gender(text: str, param_gender: str = "") -> str:
+    # 1. Явные маркеры пола в названии аромата ВСЕГДА важнее магазинного <param name="Пол">Унисекс</param>
+    title_low = re.sub(r"\bno\s+man\b", " ", strip_accents((text or "").lower()))
+    title_norm = re.sub(r"[^a-z0-9а-я\s]", " ", title_low)
+    title_norm = re.sub(r"\s+", " ", title_norm).strip()
+    title_f = bool(re.search(r"\b(pour femme|for women|for her|woman|women|femme)\b", title_norm))
+    title_m = bool(re.search(r"\b(pour homme|for men|for him|homme|man|men)\b", title_norm))
+    if title_f and not title_m:
+        return "Женский"
+    if title_m and not title_f:
+        return "Мужской"
+
+    # 2. Если в названии пол не указан — смотрим параметр фида и русское описание
     joined = strip_accents(f"{param_gender} {text}".lower())
     if any(w in joined for w in ("унисекс", "unisex", "для мужчин и женщин", "женский и мужской")):
         return "Унисекс"
