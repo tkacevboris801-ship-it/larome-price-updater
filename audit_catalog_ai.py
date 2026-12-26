@@ -7,6 +7,7 @@ import ssl
 import statistics
 import time
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
@@ -138,7 +139,6 @@ def canonical_url(raw_url: str) -> str:
         return ""
     try:
         parsed = urllib.parse.urlparse(u)
-        # Если партнёрская ссылка-обёртка (advcake / gdeslon / admitad) содержит целевой URL в параметрах — достаём его
         qs = urllib.parse.parse_qs(parsed.query)
         for key in ("ulp", "url", "to", "dl", "target", "goto", "redirect"):
             if key in qs and qs[key]:
@@ -154,7 +154,6 @@ def canonical_url(raw_url: str) -> str:
 
 
 def extract_readable_url_tokens(raw_url: str) -> list[str]:
-    """Извлекает читаемые слова из пути URL (игнорируя чисто числовые артикулы)."""
     canon = canonical_url(raw_url)
     if not canon or "/" not in canon:
         return []
@@ -164,7 +163,6 @@ def extract_readable_url_tokens(raw_url: str) -> list[str]:
     for tok in raw_tokens:
         if tok in URL_GENERIC_WORDS:
             continue
-        # Пропускаем чисто числовые ID длиннее 4 цифр (артикулы ЗЯ/Л'Этуаль/Рив Гош) и объёмы (50ml, 100ml)
         if re.fullmatch(r"\d{5,}", tok):
             continue
         if re.fullmatch(r"\d{1,3}ml", tok):
@@ -176,32 +174,22 @@ def extract_readable_url_tokens(raw_url: str) -> list[str]:
 
 
 def check_url_slug_anomaly(brand: str, title: str, concentration: str, raw_url: str) -> tuple[str, str] | None:
-    """
-    Проверяет читаемый URL товара на явные несоответствия с карточкой Sillage.
-    Возвращает (issue_type, reason) или None, если URL выглядит нормально (или чисто числовой).
-    """
     url_tokens = extract_readable_url_tokens(raw_url)
     if not url_tokens:
         return None
 
     url_token_set = set(url_tokens)
-
-    # 1. Явные не-парфюмерные товары в URL (тестер, рефил, дезодорант, отливант, набор и т.д.)
-    bad_hits = sorted(url_token_set & BAD_URL_TOKENS)
     card_tokens = set(normalize_tokens(f"{brand} {title} {concentration}"))
-    bad_hits = [w for w in bad_hits if w not in card_tokens]
+
+    bad_hits = sorted((url_token_set & BAD_URL_TOKENS) - card_tokens)
     if bad_hits:
         return ("BAD_PRODUCT_URL", f"В URL найдены стоп-слова не-парфюма: {', '.join(bad_hits)}")
 
-    # Если в URL остались только числа/короткие коды (например, goldapple.ru/19000123456), дальше по слагу не проверяем
     alpha_url_tokens = [t for t in url_tokens if re.search(r"[a-z]{3,}", t)]
     if len(alpha_url_tokens) < 2:
         return None
 
-    # 2. Лишние фланкеры или соседние ароматы в URL, которых нет в названии карточки
-    # (например, карточка 'Xerjoff Casamorati 1888', а в URL есть 'lira' или 'italica')
     extra_flankers = sorted((url_token_set & FLANKER_URL_TOKENS) - card_tokens)
-    # Исключаем parfum/cologne, если они соответствуют концентрации карточки
     conc_low = (concentration or "").lower()
     filtered_flankers = []
     for f in extra_flankers:
@@ -219,13 +207,11 @@ def check_url_slug_anomaly(brand: str, title: str, concentration: str, raw_url: 
             f"В URL есть лишние слова/фланкеры, которых нет в карточке: {', '.join(filtered_flankers)}",
         )
 
-    # 3. Проверяем, есть ли в читаемом URL хотя бы одно ключевое слово из названия аромата
     brand_toks = set(normalize_tokens(brand))
     title_toks = [
         t for t in normalize_tokens(title)
         if t not in brand_toks and t not in URL_GENERIC_WORDS and len(t) >= 3
     ]
-    # Проверяем только если название на латинице (кириллица в URL транслитерируется по-разному)
     latin_title_toks = [t for t in title_toks if re.fullmatch(r"[a-z0-9]+", t)]
     if latin_title_toks:
         url_joined = "".join(alpha_url_tokens)
@@ -249,7 +235,7 @@ def fetch_all_perfumes() -> dict[int, dict]:
     while True:
         res = exec_db(
             lambda sb, off=offset: sb.table("perfumes")
-            .select("id, brand, title, concentration, price, image_url")
+            .select("id, brand, title, concentration, gender, price, image_url")
             .order("id")
             .range(off, off + step - 1)
         )
@@ -288,43 +274,10 @@ def fetch_all_prices() -> list[dict]:
 
 
 # =====================================================================
-# 4. GEMINI API МОДЕРАТОР (ШАГ 2 — ПО ЖЕЛАНИЮ ПРИ --use-gemini)
+# 4. GEMINI API (ГРУППОВОЙ СУДЬЯ ДЛЯ ДУБЛЕЙ + ОДИНОЧНЫЙ СУДЬЯ)
 # =====================================================================
-def judge_batch_with_gemini(
-    items: list[dict],
-    api_key: str,
-    model: str = "gemini-2.5-flash-lite",
-) -> list[dict]:
-    """Отправляет пачку спорных пар в Gemini API и получает вердикт OK / MISMATCH в JSON."""
-    payload_items = [
-        {
-            "row_id": it["price_row_id"],
-            "sillage_perfume": f"{it['brand']} — {it['title']} ({it['concentration']})",
-            "store": it["store_name"],
-            "volume": it["volume"],
-            "price_rub": it["price"],
-            "store_url": it["store_url"],
-            "auto_flag": it["issue_type"],
-            "auto_reason": it["reason"],
-        }
-        for it in items
-    ]
-
-    prompt = (
-        "Ты строгий парфюмерный модератор каталога Sillage. "
-        "Проверь каждый элемент списка: совпадает ли карточка аромата Sillage (`sillage_perfume`) "
-        "с товаром по ссылке магазина (`store_url`) и ценой (`price_rub`)?\n"
-        "Правила:\n"
-        "1. Разные фланкеры и концентрации — это MISMATCH (например, Sauvage EDT != Sauvage Elixir, "
-        "Casamorati 1888 != Casamorati Lira, Aventus != Aventus Cologne).\n"
-        "2. Не-парфюм (тестер, рефил, дезодорант, крем, гель для душа, дымка для волос, набор, отливант) — это MISMATCH.\n"
-        "3. Если URL чисто числовой (как у Золотого Яблока) и цена адекватна, но сработала только дубликатная ссылка "
-        "или ценовой выброс — оцени по здравому смыслу и признакам (если не уверен — ставь UNCERTAIN).\n"
-        "Верни СТРОГО JSON-массив объектов формата:\n"
-        '[{"row_id": 123, "verdict": "MISMATCH" | "OK" | "UNCERTAIN", "confidence": 0..100, "reason_ru": "краткая причина"}]\n\n'
-        f"Список для проверки:\n{json.dumps(payload_items, ensure_ascii=False)}"
-    )
-
+def call_gemini_json(prompt: str, api_key: str, model: str = "gemini-2.5-flash-lite", retries: int = 4):
+    """Вызов Gemini REST API с авто-повторами при 429/503 (для бесплатного тарифа AI Studio)."""
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(api_key)}"
     body = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
@@ -334,51 +287,160 @@ def judge_batch_with_gemini(
         },
     }).encode("utf-8")
 
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
     ssl_ctx = ssl.create_default_context()
-    with urllib.request.urlopen(req, timeout=90, context=ssl_ctx) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    last_err = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=90, context=ssl_ctx) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            text = data["candidates"][0]["content"]["parts"][0]["text"]
+            parsed = json.loads(text)
+            if isinstance(parsed, dict) and "results" in parsed:
+                return parsed["results"]
+            return parsed if isinstance(parsed, list) else []
+        except urllib.error.HTTPError as he:
+            last_err = he
+            err_body = ""
+            try:
+                err_body = he.read().decode("utf-8", errors="ignore")[:240]
+            except Exception:
+                pass
+            if he.code in (429, 500, 503):
+                wait_s = 8 * (attempt + 1)
+                print(f"   ⏳ Лимит/таймаут Gemini ({he.code}), ждём {wait_s} сек...")
+                time.sleep(wait_s)
+                continue
+            raise RuntimeError(f"HTTP {he.code}: {err_body}") from he
+        except Exception as e:
+            last_err = e
+            time.sleep(3 * (attempt + 1))
+    raise last_err
 
-    text = data["candidates"][0]["content"]["parts"][0]["text"]
-    parsed = json.loads(text)
-    if isinstance(parsed, dict) and "results" in parsed:
-        parsed = parsed["results"]
-    return parsed if isinstance(parsed, list) else []
+
+def judge_duplicate_url_groups(
+    groups: list[dict],
+    api_key: str,
+    model: str = "gemini-2.5-flash-lite",
+) -> list[dict]:
+    """
+    Для каждой дублированной ссылки (прилипшей к 2+ разным ароматам) определяет,
+    какому ОДНОМУ perfume_id она реально принадлежит (или 0, если никому / если нельзя определить).
+    """
+    prompt = (
+        "Ты строгий парфюмерный модератор каталога Sillage.\n"
+        "Ниже список групп: в каждой группе ОДНА ссылка магазина (`url`) ошибочно привязалась сразу к нескольким разным ароматам (`candidates`).\n"
+        "Твоя задача для КАЖДОЙ группы:\n"
+        "1. Выбрать ОДИН `keep_perfume_id` из `candidates`, которому эта ссылка реально принадлежит (ориентируйся на URL, пол women/men/zhenskaya/muzhskaya, фланкеры, концентрацию EDP/EDT/Parfum/Cologne и год).\n"
+        "2. Если ссылка — это вообще не-парфюм (тестер, рефил, дезодорант, крем) или не подходит никому из кандидатов — ставь `keep_perfume_id: 0`.\n"
+        "3. Если URL чисто числовой (например, `goldapple.ru/19000123456`) и по URL + полу/цене невозможно понять, кому он принадлежит — ставь `decision: \"UNCERTAIN\"`, `keep_perfume_id: -1`, `confidence: 0`.\n"
+        "4. Если уверен, кому принадлежит ссылка (или что она не подходит никому), ставь `decision: \"RESOLVED\"` и `confidence` от 0 до 100.\n"
+        "Верни СТРОГО JSON-массив объектов:\n"
+        '[{"group_id": 1, "decision": "RESOLVED" | "UNCERTAIN", "keep_perfume_id": 123, "confidence": 95, "reason_ru": "краткая причина"}]\n\n'
+        f"Группы:\n{json.dumps(groups, ensure_ascii=False)}"
+    )
+    return call_gemini_json(prompt, api_key=api_key, model=model)
+
+
+def judge_single_rows(
+    items: list[dict],
+    api_key: str,
+    model: str = "gemini-2.5-flash-lite",
+) -> list[dict]:
+    """Проверяет одиночные подозрительные строки (фланкер в URL, ценовой выброс, BAD_PRODUCT_URL)."""
+    payload_items = [
+        {
+            "row_id": it["price_row_id"],
+            "sillage_perfume": f"{it['brand']} — {it['title']} ({it['concentration']}, {it['gender']})",
+            "store": it["store_name"],
+            "volume": it["volume"],
+            "price_rub": it["price"],
+            "store_url": it["store_url"],
+            "auto_flag": it["issue_type"],
+            "auto_reason": it["reason"],
+        }
+        for it in items
+    ]
+    prompt = (
+        "Ты строгий парфюмерный модератор каталога Sillage.\n"
+        "Проверь каждый элемент: совпадает ли карточка аромата Sillage (`sillage_perfume`) с товаром по ссылке (`store_url`) и ценой (`price_rub`)?\n"
+        "Правила:\n"
+        "1. Другой пол (мужской vs женский), другой фланкер или концентрация (EDT vs Elixir, Casamorati 1888 vs Lira, Homme vs Cologne) — это `MISMATCH`.\n"
+        "2. Не-парфюм (тестер, рефил, дезодорант, крем, гель, мист, набор, отливант) — это `MISMATCH`.\n"
+        "3. Если цена в 3+ раза ниже медианы, но URL числовой (Золотое Яблоко) и это может быть обычная скидка или другой объём — будь осторожен: ставь `UNCERTAIN`, если нет явных доказательств ошибки.\n"
+        "Верни СТРОГО JSON-массив объектов:\n"
+        '[{"row_id": 123, "verdict": "MISMATCH" | "OK" | "UNCERTAIN", "confidence": 0..100, "reason_ru": "краткая причина"}]\n\n'
+        f"Список:\n{json.dumps(payload_items, ensure_ascii=False)}"
+    )
+    return call_gemini_json(prompt, api_key=api_key, model=model)
+
+
+def recalculate_perfume_min_prices(affected_perfume_ids: set[int]):
+    """Пересчитывает perfumes.price после удаления ошибочных строк в perfume_prices."""
+    if not affected_perfume_ids:
+        return
+    ids_list = sorted(affected_perfume_ids)
+    updated = 0
+    for i in range(0, len(ids_list), 50):
+        chunk = ids_list[i : i + 50]
+        res = exec_db(
+            lambda sb, ch=chunk: sb.table("perfume_prices")
+            .select("perfume_id, price")
+            .in_("perfume_id", ch)
+            .neq("volume", "REVIEW")
+            .gt("price", 0)
+        )
+        min_by_pid: dict[int, int] = {}
+        for r in (res.data if res else None) or []:
+            pid = r["perfume_id"]
+            p = int(r["price"])
+            if pid not in min_by_pid or p < min_by_pid[pid]:
+                min_by_pid[pid] = p
+        for pid in chunk:
+            new_price = min_by_pid.get(pid, 0)
+            try:
+                exec_db(lambda sb, _pid=pid, _p=new_price: sb.table("perfumes").update({"price": _p}).eq("id", _pid), retries=2)
+                updated += 1
+            except Exception:
+                pass
+    print(f"💰 Пересчитана минимальная цена для {updated} затронутых карточек в perfumes.")
 
 
 # =====================================================================
-# 5. ОСНОВНОЙ ЗАПУСК АУДИТА
+# 5. ОСНОВНОЙ ЗАПУСК АУДИТА v2.0
 # =====================================================================
 def run_audit(
     output_csv: str = "audit_report.csv",
     use_gemini: bool = False,
     gemini_model: str = "gemini-2.5-flash-lite",
-    gemini_limit: int = 400,
+    gemini_limit: int = 0,
     auto_fix: bool = False,
-    min_confidence: int = 92,
+    min_confidence: int = 90,
 ):
     t0 = time.time()
-    print("🔍 ЗАПУСК АУДИТА БАЗЫ SILLAGE v1.0...")
+    print(f"🔍 ЗАПУСК АУДИТА БАЗЫ SILLAGE v2.0 (use_gemini={use_gemini}, model={gemini_model}, auto_fix={auto_fix})...")
 
     perfumes = fetch_all_perfumes()
     prices = fetch_all_prices()
     print(f"📦 Загружено из Supabase: {len(perfumes)} ароматов | {len(prices)} активных цен/ссылок")
 
     # 1. Поиск дублей URL (одна ссылка привязана к разным perfume_id)
+    url_to_rows: dict[str, list[dict]] = defaultdict(list)
     url_to_perfumes: dict[str, set[int]] = defaultdict(set)
     for pr in prices:
         cu = canonical_url(pr.get("store_url") or "")
         if cu:
+            url_to_rows[cu].append(pr)
             url_to_perfumes[cu].add(pr["perfume_id"])
 
     duplicate_urls = {u: pids for u, pids in url_to_perfumes.items() if len(pids) > 1}
 
-    # 2. Группировка цен по (perfume_id, volume) для поиска ценовых выбросов
+    # 2. Поиск ценовых выбросов по (perfume_id, volume)
     by_perfume_vol: dict[tuple[int, str], list[dict]] = defaultdict(list)
     for pr in prices:
         vol = (pr.get("volume") or "").strip().lower()
@@ -402,8 +464,9 @@ def run_audit(
                     f"Подозрительно высокая цена {p}₽ при медиане {int(ref_price)}₽ за {_vol} (в {p / ref_price:.1f}x выше)"
                 )
 
-    # 3. Проходим все строки perfume_prices и собираем все флаги
+    # 3. Собираем все подозрительные строки
     issues: list[dict] = []
+    issue_by_row_id: dict[int, dict] = {}
     issue_counts = Counter()
     store_counts = Counter()
 
@@ -416,6 +479,7 @@ def run_audit(
         brand = (perf.get("brand") or "").strip()
         title = (perf.get("title") or "").strip()
         conc = (perf.get("concentration") or "").strip()
+        gender = (perf.get("gender") or "Унисекс").strip()
         store_name = (pr.get("store_name") or "").strip()
         raw_url = (pr.get("store_url") or "").strip()
         cu = canonical_url(raw_url)
@@ -445,31 +509,34 @@ def run_audit(
             all_reasons = " | ".join(r for _, r in found_flags)
             issue_counts[primary_type] += 1
             store_counts[store_name] += 1
-            issues.append({
+            row_obj = {
                 "price_row_id": pr["id"],
                 "perfume_id": pid,
                 "brand": brand,
                 "title": title,
                 "concentration": conc,
+                "gender": gender,
                 "store_name": store_name,
                 "volume": pr.get("volume") or "",
                 "price": pr.get("price") or 0,
                 "store_url": raw_url,
+                "canon_url": cu,
                 "issue_type": "+".join(t for t, _ in found_flags),
                 "reason": all_reasons,
                 "ai_verdict": "",
                 "ai_confidence": "",
                 "ai_reason": "",
-            })
+            }
+            issues.append(row_obj)
+            issue_by_row_id[pr["id"]] = row_obj
 
-    # Бонусная сводка по карточкам без фото
     no_img_count = sum(1 for p in perfumes.values() if not (p.get("image_url") or "").strip())
 
     print("\n" + "=" * 68)
     print(f"📊 РЕЗУЛЬТАТЫ ЭКСПРЕСС-АУДИТА (за {time.time() - t0:.1f} сек.):")
     print(f"   • Всего подозрительных ссылок найдено: {len(issues)} из {len(prices)}")
-    print(f"   • Уникальных URL, прилипших к 2+ разным ароматам: {len(duplicate_urls)}")
-    print(f"   • Карточек без картинки (image_url пустой): {no_img_count}")
+    print(f"   • Уникальных URL-дублей (прилипли к 2+ ароматам): {len(duplicate_urls)}")
+    print(f"   • Карточек без картинки: {no_img_count}")
     if issue_counts:
         print("\n   По типам проблем:")
         for k, v in issue_counts.most_common():
@@ -480,81 +547,173 @@ def run_audit(
             print(f"     - {k}: {v}")
     print("=" * 68)
 
-    # Приоритизируем самые критичные проблемы (где сработало 2+ флага или BAD_PRODUCT/FLANKER/DUPLICATE)
-    priority_order = {
-        "BAD_PRODUCT_URL": 0,
-        "FLANKER_MISMATCH_URL": 1,
-        "DUPLICATE_URL": 2,
-        "PRICE_OUTLIER": 3,
-        "MISSING_TITLE_IN_URL": 4,
-    }
-    issues.sort(
-        key=lambda x: (
-            -x["issue_type"].count("+"),
-            priority_order.get(x["issue_type"].split("+")[0], 9),
-            x["store_name"],
-        )
-    )
-
-    if issues:
-        print("\n🔎 ТОП-25 ПРИМЕРОВ НАЙДЕННЫХ НЕСООТВЕТСТВИЙ:")
-        for idx, it in enumerate(issues[:25], 1):
-            print(
-                f"  {idx:2d}. [{it['issue_type']}] {it['brand']} — {it['title']} | "
-                f"{it['store_name']} ({it['volume']} = {it['price']}₽)\n"
-                f"      Причина: {it['reason']}\n"
-                f"      URL: {it['store_url'][:110]}"
-            )
-
-    # 4. Опционально: Шаг 2 — проверка спорных строк через Gemini API
+    # 4. Шаг 2 — Групповой + Одиночный AI-судья на Gemini API
     if use_gemini and issues:
         api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
         if not api_key:
-            print("\n⚠️ Флаг --use-gemini включён, но секрет GEMINI_API_KEY не задан. Пропускаем AI-проверку.")
+            print("\n⚠️ Флаг --use-gemini включён, но секрет GEMINI_API_KEY пустой! Добавь его в GitHub Secrets.")
         else:
-            to_judge = issues[:gemini_limit] if gemini_limit > 0 else issues
-            print(f"\n🤖 Запускаем AI-модерацию ({gemini_model}) для {len(to_judge)} подозрительных ссылок...")
-            by_row_id = {it["price_row_id"]: it for it in to_judge}
-            batch_size = 35
-            confirmed_mismatch_ids: list[int] = []
+            rows_to_delete: dict[int, dict] = {}
+            rows_kept = 0
+            rows_uncertain = 0
 
-            for i in range(0, len(to_judge), batch_size):
-                batch = to_judge[i : i + batch_size]
+            # --- 4A. ГРУППОВАЯ ПРОВЕРКА ДУБЛЕЙ URL ---
+            dup_groups_payload = []
+            group_meta: dict[int, dict] = {}
+            gid = 0
+            for cu, pids in sorted(duplicate_urls.items()):
+                gid += 1
+                rows_in_group = [r for r in url_to_rows[cu] if r["perfume_id"] in perfumes]
+                if not rows_in_group:
+                    continue
+                by_pid: dict[int, list[dict]] = defaultdict(list)
+                for r in rows_in_group:
+                    by_pid[r["perfume_id"]].append(r)
+
+                cands = []
+                for pid, prows in by_pid.items():
+                    pf = perfumes[pid]
+                    vols_str = ", ".join(f"{x['volume']}={x['price']}₽" for x in prows[:3])
+                    cands.append({
+                        "perfume_id": pid,
+                        "name": f"{pf.get('brand', '')} — {pf.get('title', '')} ({pf.get('concentration', '')}, {pf.get('gender', '')})",
+                        "offers": vols_str,
+                    })
+
+                dup_groups_payload.append({
+                    "group_id": gid,
+                    "store": rows_in_group[0].get("store_name", ""),
+                    "url": cu,
+                    "candidates": cands,
+                })
+                group_meta[gid] = {"by_pid": by_pid, "url": cu}
+
+            if gemini_limit and gemini_limit > 0:
+                dup_groups_payload = dup_groups_payload[:gemini_limit]
+
+            print(f"\n🤖 [4A] Групповой AI-судья ({gemini_model}): проверяем {len(dup_groups_payload)} групп дублированных URL...")
+            group_batch_size = 22
+            for i in range(0, len(dup_groups_payload), group_batch_size):
+                batch = dup_groups_payload[i : i + group_batch_size]
                 try:
-                    verdicts = judge_batch_with_gemini(batch, api_key=api_key, model=gemini_model)
+                    verdicts = judge_duplicate_url_groups(batch, api_key=api_key, model=gemini_model)
+                    for v in verdicts:
+                        g_id = v.get("group_id")
+                        if g_id not in group_meta:
+                            continue
+                        decision = str(v.get("decision") or "").upper()
+                        keep_pid = v.get("keep_perfume_id")
+                        conf = int(v.get("confidence") or 0)
+                        reason_ru = str(v.get("reason_ru") or "")
+                        by_pid = group_meta[g_id]["by_pid"]
+
+                        if decision != "RESOLVED" or keep_pid == -1 or conf < min_confidence:
+                            for prows in by_pid.values():
+                                for r in prows:
+                                    if r["id"] in issue_by_row_id:
+                                        issue_by_row_id[r["id"]]["ai_verdict"] = "UNCERTAIN"
+                                        issue_by_row_id[r["id"]]["ai_confidence"] = conf
+                                        issue_by_row_id[r["id"]]["ai_reason"] = reason_ru
+                                        rows_uncertain += 1
+                            continue
+
+                        for pid, prows in by_pid.items():
+                            for r in prows:
+                                obj = issue_by_row_id.get(r["id"])
+                                if not obj:
+                                    continue
+                                if pid == keep_pid:
+                                    obj["ai_verdict"] = "KEEP"
+                                    obj["ai_confidence"] = conf
+                                    obj["ai_reason"] = reason_ru
+                                    rows_kept += 1
+                                else:
+                                    obj["ai_verdict"] = "DELETE"
+                                    obj["ai_confidence"] = conf
+                                    obj["ai_reason"] = reason_ru
+                                    rows_to_delete[r["id"]] = obj
+                    print(f"   ✅ Групп проверено: {min(i + group_batch_size, len(dup_groups_payload))}/{len(dup_groups_payload)}")
+                    time.sleep(4.2)
+                except Exception as ai_err:
+                    print(f"   ⚠️ Ошибка в пачке групп {i}: {ai_err}")
+                    time.sleep(6.0)
+
+            # --- 4B. ОДИНОЧНАЯ ПРОВЕРКА ОСТАЛЬНЫХ ПОДОЗРИТЕЛЬНЫХ СТРОК (НЕ ДУБЛЕЙ) ---
+            non_dup_issues = [it for it in issues if "DUPLICATE_URL" not in it["issue_type"]]
+            if gemini_limit and gemini_limit > 0:
+                non_dup_issues = non_dup_issues[:gemini_limit]
+
+            print(f"\n🤖 [4B] Одиночный AI-судья ({gemini_model}): проверяем {len(non_dup_issues)} фланкеров и ценовых выбросов...")
+            single_batch_size = 30
+            for i in range(0, len(non_dup_issues), single_batch_size):
+                batch = non_dup_issues[i : i + single_batch_size]
+                try:
+                    verdicts = judge_single_rows(batch, api_key=api_key, model=gemini_model)
                     for v in verdicts:
                         rid = v.get("row_id")
-                        if rid in by_row_id:
-                            verdict = str(v.get("verdict") or "").upper()
-                            conf = int(v.get("confidence") or 0)
-                            reason_ru = str(v.get("reason_ru") or "")
-                            by_row_id[rid]["ai_verdict"] = verdict
-                            by_row_id[rid]["ai_confidence"] = conf
-                            by_row_id[rid]["ai_reason"] = reason_ru
-                            if verdict == "MISMATCH" and conf >= min_confidence:
-                                confirmed_mismatch_ids.append(rid)
-                    print(f"   ✅ Проверено {min(i + batch_size, len(to_judge))}/{len(to_judge)}...")
-                    time.sleep(1.0)
+                        obj = issue_by_row_id.get(rid)
+                        if not obj:
+                            continue
+                        verdict = str(v.get("verdict") or "").upper()
+                        conf = int(v.get("confidence") or 0)
+                        reason_ru = str(v.get("reason_ru") or "")
+                        obj["ai_confidence"] = conf
+                        obj["ai_reason"] = reason_ru
+                        if verdict == "MISMATCH" and conf >= min_confidence:
+                            obj["ai_verdict"] = "DELETE"
+                            rows_to_delete[rid] = obj
+                        elif verdict == "OK":
+                            obj["ai_verdict"] = "KEEP"
+                            rows_kept += 1
+                        else:
+                            obj["ai_verdict"] = "UNCERTAIN"
+                            rows_uncertain += 1
+                    print(f"   ✅ Одиночных проверено: {min(i + single_batch_size, len(non_dup_issues))}/{len(non_dup_issues)}")
+                    time.sleep(4.2)
                 except Exception as ai_err:
-                    print(f"   ⚠️ Ошибка пачки {i}: {ai_err}")
-                    time.sleep(2.0)
+                    print(f"   ⚠️ Ошибка в одиночной пачке {i}: {ai_err}")
+                    time.sleep(6.0)
 
-            print(f"🤖 AI подтвердил явных несоответствий (MISMATCH >= {min_confidence}%): {len(confirmed_mismatch_ids)}")
+            print("\n" + "=" * 68)
+            print(f"🤖 ИТОГИ AI-МОДЕРАЦИИ (порог уверенности >= {min_confidence}%):")
+            print(f"   • 🗑️ К удалению (DELETE): {len(rows_to_delete)} кривых ссылок")
+            print(f"   • ✅ Оставляем (KEEP):    {rows_kept} правильных ссылок")
+            print(f"   • ❓ Спорные (UNCERTAIN): {rows_uncertain} (не трогаем)")
+            print("=" * 68)
 
-            if auto_fix and confirmed_mismatch_ids:
-                print(f"🧹 Удаляем {len(confirmed_mismatch_ids)} подтверждённых кривых ссылок из perfume_prices...")
+            if rows_to_delete:
+                print("\n🔎 ПРИМЕРЫ РЕШЕНИЙ AI (ТОП-25 К УДАЛЕНИЮ):")
+                for idx, obj in enumerate(list(rows_to_delete.values())[:25], 1):
+                    print(
+                        f"  {idx:2d}. [DELETE {obj['ai_confidence']}%] {obj['brand']} — {obj['title']} ({obj['gender']}) | "
+                        f"{obj['store_name']} ({obj['volume']} = {obj['price']}₽)\n"
+                        f"      AI: {obj['ai_reason']}\n"
+                        f"      URL: {obj['store_url'][:110]}"
+                    )
+
+            if auto_fix and rows_to_delete:
+                del_ids = list(rows_to_delete.keys())
+                affected_pids = {obj["perfume_id"] for obj in rows_to_delete.values()}
+                print(f"\n🧹 AUTO-FIX: удаляем {len(del_ids)} подтверждённых кривых ссылок из perfume_prices...")
                 deleted = 0
-                for j in range(0, len(confirmed_mismatch_ids), 50):
-                    chunk = confirmed_mismatch_ids[j : j + 50]
+                for j in range(0, len(del_ids), 50):
+                    chunk = del_ids[j : j + 50]
                     exec_db(lambda sb, ch=chunk: sb.table("perfume_prices").delete().in_("id", ch))
                     deleted += len(chunk)
                 print(f"✅ Удалено кривых строк из perfume_prices: {deleted}")
+                recalculate_perfume_min_prices(affected_pids)
+            elif rows_to_delete and not auto_fix:
+                print("\n🛡️ Режим auto_fix=false: база НЕ изменена. Если примеры выше верные, запусти экшен с auto_fix=true!")
 
-    # 5. Сохраняем CSV-отчёт
+    # 5. Сохраняем подробный CSV-отчёт
     if issues:
-        fieldnames = list(issues[0].keys())
+        fieldnames = [
+            "price_row_id", "perfume_id", "brand", "title", "concentration", "gender",
+            "store_name", "volume", "price", "store_url", "issue_type", "reason",
+            "ai_verdict", "ai_confidence", "ai_reason",
+        ]
         with open(output_csv, "w", encoding="utf-8-sig", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames, delimiter=";")
+            writer = csv.DictWriter(f, fieldnames=fieldnames, delimiter=";", extrasaction="ignore")
             writer.writeheader()
             writer.writerows(issues)
         print(f"\n💾 Подробный отчёт сохранён в {output_csv} ({len(issues)} строк)")
@@ -563,13 +722,13 @@ def run_audit(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Аудит базы ароматов Sillage (экспресс-фильтры + Gemini AI модератор)")
+    parser = argparse.ArgumentParser(description="Аудит базы ароматов Sillage v2.0 (групповой Gemini AI-судья)")
     parser.add_argument("--output", type=str, default="audit_report.csv", help="Путь к CSV-отчёту")
-    parser.add_argument("--use-gemini", action="store_true", help="Подключить Gemini API для проверки подозрительных ссылок")
+    parser.add_argument("--use-gemini", action="store_true", help="Подключить Gemini API для AI-модерации")
     parser.add_argument("--model", type=str, default="gemini-2.5-flash-lite", help="Модель Gemini API")
-    parser.add_argument("--gemini-limit", type=int, default=400, help="Сколько подозрительных ссылок отправить в Gemini (0 = все)")
-    parser.add_argument("--auto-fix", action="store_true", help="Автоматически удалять подтверждённые Gemini кривые ссылки")
-    parser.add_argument("--min-confidence", type=int, default=92, help="Минимальная уверенность Gemini для --auto-fix")
+    parser.add_argument("--gemini-limit", type=int, default=0, help="Лимит групп/строк для Gemini (0 = все)")
+    parser.add_argument("--auto-fix", action="store_true", help="Автоматически удалять подтверждённые AI кривые ссылки и пересчитывать цены")
+    parser.add_argument("--min-confidence", type=int, default=90, help="Минимальная уверенность Gemini для удаления (по умолчанию 90)")
     args, _ = parser.parse_known_args()
     run_audit(
         output_csv=args.output,
