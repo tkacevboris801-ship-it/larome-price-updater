@@ -167,7 +167,9 @@ def extract_concentration_key(title: str, db_conc: str | None = None) -> str:
             return "edp"
         if re.search(r"\b(extrait de parfum|extrait|экстракт)\b", low):
             return "extrait"
-        if re.search(r"\b(le parfum|parfum|духи)\b", low):
+        if re.search(r"\ble parfum\b", low):
+            return "le_parfum"
+        if re.search(r"\b(parfum|духи)\b", low):
             return "parfum"
     return ""
 
