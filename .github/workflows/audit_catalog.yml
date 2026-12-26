@@ -1,0 +1,59 @@
+name: Audit Catalog (AI & Quality Check)
+
+on:
+  workflow_dispatch:
+    inputs:
+      use_gemini:
+        description: 'Подключить Gemini API для AI-проверки (true/false)'
+        required: false
+        default: 'false'
+      gemini_limit:
+        description: 'Максимум спорных ссылок для Gemini (0 = все)'
+        required: false
+        default: '400'
+      auto_fix:
+        description: 'Автоматически удалять подтверждённые AI кривые ссылки (true/false)'
+        required: false
+        default: 'false'
+
+jobs:
+  audit-catalog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install supabase
+
+      - name: Run catalog audit
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          EXTRA_FLAGS=""
+          if [ "${{ github.event.inputs.use_gemini }}" = "true" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --use-gemini --gemini-limit ${{ github.event.inputs.gemini_limit || '400' }}"
+          fi
+          if [ "${{ github.event.inputs.auto_fix }}" = "true" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --auto-fix"
+          fi
+          python audit_catalog_ai.py --output audit_report.csv $EXTRA_FLAGS
+
+      - name: Upload audit report CSV
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sillage-audit-report
+          path: audit_report.csv
+          if-no-files-found: ignore
