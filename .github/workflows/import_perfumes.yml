@@ -3,6 +3,10 @@ name: Weekly Import New Perfumes
 on:
   workflow_dispatch:
     inputs:
+      brand_query:
+        description: 'Бренд или линейка (например: Xerjoff Casamorati). Пусто = все бренды'
+        required: false
+        default: ''
       target_limit:
         description: 'Максимум новых духов за один запуск'
         required: false
@@ -43,6 +47,7 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          BRAND_QUERY: ${{ github.event.inputs.brand_query }}
         run: |
           TARGET="${{ github.event.inputs.target_limit || '300' }}"
           STORE="${{ github.event.inputs.store || 'all' }}"
@@ -50,5 +55,5 @@ jobs:
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
             DRY_FLAG="--dry-run"
           fi
-          echo "🆕 Импорт новинок из 4 официальных XML-фидов: target=$TARGET, store=$STORE $DRY_FLAG"
-          python import_new_perfumes.py --target "$TARGET" --store "$STORE" $DRY_FLAG
+          echo "🆕 Импорт новинок из 4 официальных XML-фидов: target=$TARGET, store=$STORE, query='$BRAND_QUERY' $DRY_FLAG"
+          python import_new_perfumes.py --target "$TARGET" --store "$STORE" --query "$BRAND_QUERY" $DRY_FLAG
