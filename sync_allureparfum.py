@@ -197,7 +197,8 @@ def fetch_allure_offers_for_perfume(
     brand: str,
     title: str,
     candidate_urls: list[str],
-    target_conc: str | None,
+    target_conc: str | None = None,
+    target_gender: str | None = None,
 ) -> tuple[str, list[dict]]:
     """
     Тихий однопоточный HTTP-запрос карточки AllureParfum через Yandex RU Relay.
@@ -227,7 +228,7 @@ def fetch_allure_offers_for_perfume(
                 saw_blocked = True
                 break
             saw_valid = True
-            if not up._is_new_store_page_match(brand, title, h1_t, doc_t, final_u, target_conc=target_conc):
+            if not up._is_new_store_page_match(brand, title, h1_t, doc_t, final_u, target_conc=target_conc, target_gender=target_gender):
                 continue
             base_u = final_u.split("?")[0]
             h_offers = up.extract_multi_row_store_offers_from_html(h_html, STORE_NAME, base_u)
@@ -310,8 +311,8 @@ def main():
     # 2. Загружаем список ароматов из Supabase
     if search_filter:
         longest_word = max(search_filter.split(), key=len)
-        res_t = up.safe_db(up.supabase.table("perfumes").select("id, title, brand, price").ilike("title", f"%{longest_word}%"))
-        res_b = up.safe_db(up.supabase.table("perfumes").select("id, title, brand, price").ilike("brand", f"%{longest_word}%"))
+        res_t = up.safe_db(up.supabase.table("perfumes").select("id, title, brand, price, gender, concentration").ilike("title", f"%{longest_word}%"))
+        res_b = up.safe_db(up.supabase.table("perfumes").select("id, title, brand, price, gender, concentration").ilike("brand", f"%{longest_word}%"))
         seen_ids = set()
         perfumes = []
         for row in (res_t.data if res_t and res_t.data else []) + (res_b.data if res_b and res_b.data else []):
@@ -345,23 +346,27 @@ def main():
         if not brand or not title:
             continue
 
-        direct_urls = up.build_direct_store_product_urls("allureparfum", "https://allureparfum.ru", brand, title)
+        target_gender = (p.get("gender") or "").strip() or None
+        db_conc = (p.get("concentration") or "").strip()
+        target_conc_plan = up.extract_concentration_group(title) or up.extract_concentration_group(db_conc)
+        direct_urls = up.build_direct_store_product_urls("allureparfum", "https://allureparfum.ru", brand, title, target_gender=target_gender)
         cand_urls: list[str] = []
 
         if up.ALLURE_SITEMAP_READY:
-            sm_matches = up.lookup_allureparfum_sitemap_urls(brand, title, direct_urls)
+            sm_matches = up.lookup_allureparfum_sitemap_urls(brand, title, direct_urls, target_conc=target_conc_plan, target_gender=target_gender)
             cand_urls = [u for u, _ in sm_matches]
         elif search_filter:
             cand_urls = direct_urls[:3]
 
-        # Известную валидную ссылку из БД ставим первой
+        # Известную валидную ссылку из БД ставим первой (только если она проходит проверку пола/фланкеров/концентрации!)
         for r in existing_by_pid.get(pid, []):
             su = (r.get("store_url") or "").strip().split("?", 1)[0]
             if su.startswith("http") and "allureparfum.ru/" in su.lower():
                 if (not up.ALLURE_SITEMAP_READY) or (su in up.ALLURE_SITEMAP_URLS):
-                    if su not in cand_urls:
-                        cand_urls.insert(0, su)
-                    break
+                    if up.is_strict_match(brand, brand, title, su, check_flankers=True, target_conc=target_conc_plan, target_gender=target_gender):
+                        if su not in cand_urls:
+                            cand_urls.insert(0, su)
+                        break
 
         if cand_urls:
             tasks.append((p, cand_urls))
@@ -408,9 +413,11 @@ def main():
         brand = str(p.get("brand") or "").strip()
         title = str(p.get("title") or "").strip()
         old_price = int(p.get("price") or 0)
-        target_conc = up.extract_concentration_group(title)
+        target_gender = (p.get("gender") or "").strip() or None
+        db_conc = (p.get("concentration") or "").strip()
+        target_conc = up.extract_concentration_group(title) or up.extract_concentration_group(db_conc)
 
-        status, offers = fetch_allure_offers_for_perfume(brand, title, cand_urls, target_conc)
+        status, offers = fetch_allure_offers_for_perfume(brand, title, cand_urls, target_conc, target_gender=target_gender)
 
         if status == up.STATUS_BLOCKED:
             blocked_cnt += 1
