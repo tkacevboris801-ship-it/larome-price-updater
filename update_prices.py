@@ -36,6 +36,11 @@ BRAND_CANONICAL_ALIASES = {
     "editionsdeparfumsfredericmalle": "fredericmalle",
     "MaisonMargiela".lower(): "maisonmargiela",
     "maisonmartinmargiela": "maisonmargiela",
+    "xerjoff": "xerjoff",
+    "casamorati": "casamorati",
+    "casamorati1888": "casamorati",
+    "xerjoffcasamorati": "casamorati",
+    "xerjoffcasamorati1888": "casamorati",
 }
 
 
@@ -196,6 +201,10 @@ FLANKER_MARKERS = [
     "intensite", "elixir", "absolu", "absolute", "absolue", "fraiche",
     "noir", "blanche", "rouge", "extreme", "sport", "velvet", "florale",
     "floral", "nectar", "le parfum", "l'extrait", "extrait", "acqua",
+    "cologne", "limited edition", "collector",
+    "2020", "2021", "2022", "2023", "2024", "2025", "2026",
+    "casamorati", "lira", "italica", "mefisto", "dama bianca", "bouquet ideale",
+    "dolce amalfi", "fiero", "regio", "quattro pizzi", "gran ballo", "la tosca", "1888",
     "forever", "summer vibes", "italian love", "paradoxe intense",
     "virtual flower", "libre intense", "libre le parfum", "libre platine",
     "over red", "good girl blush", "very good girl", "good girl supreme",
@@ -264,16 +273,97 @@ def normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", clean).strip()
 
 
+def _strip_generic_store_seo(text: str) -> str:
+    """Убирает общие SEO-фразы вроде «купить духи», чтобы они не ломали определение концентрации."""
+    s = strip_accents((text or "").lower())
+    s = re.sub(
+        r"(?:купить|оригинальн\w*|интернет[\s-]*магазин\w*|каталог\w*|пробник\w*|отливант\w*|заказать)\s+дух\w*",
+        " ",
+        s,
+    )
+    return s
+
+
 def extract_concentration_group(text: str) -> str | None:
-    lower = strip_accents((text or "").lower())
-    if re.search(r"\b(eau de toilette|edt|туалетная вода)\b", lower):
+    lower = _strip_generic_store_seo(text)
+    lower_spaced = re.sub(r"[-_/]+", " ", lower)
+    if re.search(r"\b(eau de toilette|edt|туалетная вода)\b", lower_spaced):
         return "edt"
-    if re.search(r"\b(eau de cologne|edc|одеколон)\b", lower):
+    if re.search(r"\b(eau de cologne|cologne|edc|одеколон)\b", lower_spaced):
         return "edc"
-    if re.search(r"\b(eau de parfum|edp|парфюмерная вода|парфюмированная вода)\b", lower):
+    if re.search(r"\b(eau de parfum|edp|парфюмерная вода|парфюмированная вода)\b", lower_spaced):
         return "edp"
-    if re.search(r"\b(extrait de parfum|extrait|parfum|духи|экстракт)\b", lower):
+    if re.search(r"\b(extrait de parfum|extrait|экстракт)\b", lower_spaced):
+        return "extrait"
+    if re.search(r"\b(le parfum|parfum|духи)\b", lower_spaced):
         return "parfum"
+    return None
+
+
+def extract_gender_from_url(url_str: str) -> str | None:
+    """Определяет пол карточки строго по URL-пути/слагу магазина (AllureParfum, Orental, Discenter и др.)."""
+    if not url_str:
+        return None
+    u = strip_accents(url_str.lower())
+    if "/men-woman/" in u or "/uniseks" in u or "/unisex" in u:
+        # Даже в унисекс-разделе сам слаг может явно указывать пол (например, overture-man.html)
+        slug = u.split("?")[0].rstrip("/").split("/")[-1]
+        if re.search(r"(?:^|[-_])(pour-homme|for-men|for-him|homme|man|men)(?:[-_.]|$)", slug):
+            return "male"
+        if re.search(r"(?:^|[-_])(pour-femme|for-women|for-her|femme|woman|women)(?:[-_.]|$)", slug):
+            return "female"
+        return None
+    if (
+        "/muzhskaya-parfyumeriya/" in u
+        or "/man/" in u
+        or "/men/" in u
+        or re.search(r"(?:^|/)\d+-man-", u)
+        or re.search(r"(?:^|[-_/])(pour-homme|for-men|for-him)(?:[-_/.]|$)", u)
+    ):
+        return "male"
+    if (
+        "/zhenskaya-parfyumeriya/" in u
+        or "/woman/" in u
+        or "/women/" in u
+        or re.search(r"(?:^|/)\d+-women-", u)
+        or re.search(r"(?:^|[-_/])(pour-femme|for-women|for-her)(?:[-_/.]|$)", u)
+    ):
+        return "female"
+    slug = u.split("?")[0].rstrip("/").split("/")[-1]
+    if re.search(r"(?:^|[-_])(homme|man|men)(?:[-_.]|$)", slug):
+        return "male"
+    if re.search(r"(?:^|[-_])(femme|woman|women)(?:[-_.]|$)", slug):
+        return "female"
+    return None
+
+
+def extract_gender_from_text(text: str) -> str | None:
+    """Определяет пол из названия аромата или поля gender в БД (исключая «no man» вроде Rose of No Man's Land)."""
+    if not text:
+        return None
+    low = strip_accents(text.lower())
+    low_clean = re.sub(r"\bno\s+man\b", " ", low)
+    low_norm = normalize_text(low_clean)
+    has_male = bool(re.search(r"\b(pour homme|for him|for men|homme|man|men|masculin|male|мужск\w*)\b", low_norm))
+    has_female = bool(re.search(r"\b(pour femme|for her|for women|femme|woman|women|feminin|female|женск\w*)\b", low_norm))
+    if has_male and not has_female:
+        return "male"
+    if has_female and not has_male:
+        return "female"
+    return None
+
+
+def resolve_target_gender(title: str, target_gender: str | None = None) -> str | None:
+    """Явные маркеры пола в названии (Pour Homme / Woman) имеют приоритет над полем gender в БД (часто там ошибочно «Унисекс»)."""
+    from_title = extract_gender_from_text(title)
+    if from_title:
+        return from_title
+    if target_gender:
+        tg = strip_accents(str(target_gender).lower()).strip()
+        if any(w in tg for w in ("муж", "male", "man", "men", "homme")):
+            return "male"
+        if any(w in tg for w in ("жен", "female", "woman", "women", "femme")):
+            return "female"
     return None
 
 
@@ -345,7 +435,8 @@ def is_strict_match(
     title: str,
     url_str: str = "",
     check_flankers: bool = True,
-    target_conc: str | None = None
+    target_conc: str | None = None,
+    target_gender: str | None = None,
 ) -> bool:
     combined_raw = strip_accents(f"{candidate_text} {url_str}".lower())
 
@@ -407,42 +498,65 @@ def is_strict_match(
             if tt not in cand_norm:
                 return False
 
-    is_male_title = any(w in title_norm.split() for w in ("homme", "men", "man", "him"))
-    if not is_male_title:
-        if re.search(r"\b(pour homme|for him|for men)\b", cand_norm):
+    # 1. ЖЁСТКАЯ ЗАЩИТА ПО ПОЛУ (из названия, поля gender БД, URL-раздела и текста карточки)
+    resolved_target_g = resolve_target_gender(title, target_gender)
+    cand_url_g = extract_gender_from_url(url_str)
+    cand_txt_g = extract_gender_from_text(candidate_text)
+    cand_g = cand_url_g or cand_txt_g
+    if resolved_target_g == "male":
+        if cand_g == "female" or re.search(r"\b(pour femme|for her|for women|femme|woman|women)\b", cand_norm):
+            return False
+    elif resolved_target_g == "female":
+        if cand_g == "male" or re.search(r"\b(pour homme|for him|for men|homme|man|men)\b", cand_norm):
             return False
     else:
-        if re.search(r"\b(pour femme|for her|for women|woman)\b", cand_norm):
+        # Унисекс/не задан: отсекаем явные гендерные фланкеры, если их нет в названии
+        if re.search(r"\b(pour homme|for him|for men)\b", cand_norm):
+            return False
+        if re.search(r"\b(pour femme|for her|for women)\b", cand_norm):
             return False
 
+    # 2. ФЛАНКЕРЫ И ГОДЫ (если маркер есть у кандидата, но отсутствует в названии — отсекаем)
     if check_flankers:
         for marker in FLANKER_MARKERS:
             m_norm = normalize_text(marker)
             if re.search(rf"\b{re.escape(m_norm)}\b", cand_norm) and not re.search(rf"\b{re.escape(m_norm)}\b", title_norm):
                 return False
 
-    # ЖЁСТКАЯ ЗАЩИТА ПО URL-СЛАГУ КАРТОЧКИ (для Арома-Бутик, Оренталь и AllureParfum):
-    # Если передан URL/слаг карточки этих магазинов (например, `noir-pour-femme.html` или `tom-ford-noir`),
-    # то в URL-слаге НЕ должно быть посторонних слов названия (таких как `pour`, `femme`, `anthracite`, `extreme`),
-    # которых нет в самом бренде или названии искомого парфюма!
+        # Обратная защита для старших/редких концентраций и фланкеров:
+        # Если в названии карточки БД явно указаны Extrait / Elixir / Cologne / Le Parfum / standalone Parfum
+        # (не Eau de Parfum!), кандидат ОБЯЗАН содержать этот маркер (чтобы Bloom Parfum не клеился к обычному Bloom EDP).
+        title_no_edp = re.sub(r"\beau de parfum\b", " ", title_norm)
+        cand_no_edp = re.sub(r"\beau de parfum\b", " ", normalize_text(_strip_generic_store_seo(f"{candidate_text} {url_str}")))
+        if re.search(r"\bextrait\b", title_norm) and not re.search(r"\b(extrait|экстракт)\b", cand_no_edp):
+            return False
+        if re.search(r"\belixir\b", title_norm) and not re.search(r"\b(elixir|эликсир)\b", cand_no_edp):
+            return False
+        if re.search(r"\bcologne\b", title_norm) and not re.search(r"\b(cologne|edc|одеколон)\b", cand_no_edp):
+            return False
+        if re.search(r"\b(le parfum|parfum)\b", title_no_edp) and not re.search(r"\b(parfum|extrait|духи|экстракт)\b", cand_no_edp):
+            return False
+
+    # 3. ЖЁСТКАЯ ЗАЩИТА ПО URL-СЛАГУ КАРТОЧКИ (для Арома-Бутик, Оренталь и AllureParfum)
     if url_str and any(k in url_str.lower() for k in ("aroma-butik.ru", "orental.ru", "allureparfum.ru")) or (url_str and "/" not in url_str and "-" in url_str):
         u_slug_part = url_str.split("?")[0].rstrip("/").split("/")[-1].replace(".html", "")
         u_slug_words = normalize_text(u_slug_part).split()
-        allowed_slug_words = set(normalize_text(f"{brand} {title}").split()) | SERVICE_WORDS | OPTIONAL_COLLECTION_WORDS | {"parfum", "parfums", "perfume", "perfumes"}
-        # Удаляем из SERVICE_WORDS для проверки слага слова "pour", "femme", "homme", если их нет в самом названии аромата!
+        collapsed_bt = re.sub(r"([a-z0-9а-я])['’`]s\b", r"\1s", strip_accents(f"{brand} {title}").lower())
+        allowed_slug_words = set(normalize_text(f"{brand} {title}").split()) | set(normalize_text(collapsed_bt).split()) | SERVICE_WORDS | OPTIONAL_COLLECTION_WORDS | {"parfum", "parfums", "perfume", "perfumes"}
         title_raw_words = set(normalize_text(title).split())
-        for gender_flanker in ("pour", "femme", "homme", "her", "him"):
+        for gender_flanker in ("pour", "femme", "homme", "her", "him", "woman", "women", "man", "men", "cologne", "extrait", "elixir"):
             if gender_flanker not in title_raw_words:
                 allowed_slug_words.discard(gender_flanker)
         extra_slug_words = [sw for sw in u_slug_words if sw not in allowed_slug_words and not sw.isdigit() and len(sw) >= 2]
         if extra_slug_words:
             return False
 
-    if target_conc:
+    # 4. СТРОГАЯ ЗАЩИТА ПО КОНЦЕНТРАЦИИ (без поблажки edp == parfum!)
+    eff_target_conc = target_conc or extract_concentration_group(title)
+    if eff_target_conc:
         cand_conc = extract_concentration_group(f"{candidate_text} {url_str}")
-        if cand_conc and cand_conc != target_conc:
-            if not ({cand_conc, target_conc} == {"edp", "parfum"}):
-                return False
+        if cand_conc and cand_conc != eff_target_conc:
+            return False
 
     return True
 
@@ -1838,7 +1952,13 @@ def get_store_brand_slugs(brand: str) -> list[str]:
     return out[:3]
 
 
-def build_direct_store_product_urls(store_key: str, base_domain: str, brand: str, title: str) -> list[str]:
+def build_direct_store_product_urls(
+    store_key: str,
+    base_domain: str,
+    brand: str,
+    title: str,
+    target_gender: str | None = None,
+) -> list[str]:
     b_slugs = get_store_brand_slugs(brand)
     if not b_slugs:
         return []
@@ -1854,6 +1974,7 @@ def build_direct_store_product_urls(store_key: str, base_domain: str, brand: str
     if not t_slug:
         return []
 
+    g = resolve_target_gender(title, target_gender)
     urls = []
     if store_key == "aromabutik":
         for bs in b_slugs[:2]:
@@ -1863,18 +1984,27 @@ def build_direct_store_product_urls(store_key: str, base_domain: str, brand: str
         if not t_slug.startswith(b_slug):
             urls.append(f"{base_domain}/product/{t_slug}/")
     elif store_key == "orental":
+        if g == "male":
+            sections = ("man", "men-woman")
+        elif g == "female":
+            sections = ("woman", "men-woman")
+        else:
+            sections = ("men-woman", "woman", "man")
         for bs in b_slugs[:2]:
-            for section in ("men-woman", "woman", "man"):
+            for section in sections:
                 u_or = f"{base_domain}/{section}/{bs}/{t_slug}/"
                 if u_or not in urls:
                     urls.append(u_or)
     elif store_key == "allureparfum":
-        urls.append(f"{base_domain}/katalog/zhenskaya-parfyumeriya/{b_slug}/{b_slug}-{t_slug}.html")
-        urls.append(f"{base_domain}/katalog/muzhskaya-parfyumeriya/{b_slug}/{b_slug}-{t_slug}.html")
-        urls.append(f"{base_domain}/katalog/zhenskaya-parfyumeriya/{b_slug}/{t_slug}.html")
-        urls.append(f"{base_domain}/katalog/muzhskaya-parfyumeriya/{b_slug}/{t_slug}.html")
-        urls.append(f"{base_domain}/katalog/uniseks-parfyumeriya/{b_slug}/{b_slug}-{t_slug}.html")
-        urls.append(f"{base_domain}/katalog/uniseks-parfyumeriya/{b_slug}/{t_slug}.html")
+        if g == "male":
+            ap_cats = ("muzhskaya-parfyumeriya", "uniseks-parfyumeriya")
+        elif g == "female":
+            ap_cats = ("zhenskaya-parfyumeriya", "uniseks-parfyumeriya")
+        else:
+            ap_cats = ("uniseks-parfyumeriya", "zhenskaya-parfyumeriya", "muzhskaya-parfyumeriya")
+        for cat in ap_cats:
+            urls.append(f"{base_domain}/katalog/{cat}/{b_slug}/{b_slug}-{t_slug}.html")
+            urls.append(f"{base_domain}/katalog/{cat}/{b_slug}/{t_slug}.html")
     return urls
 
 
@@ -2027,7 +2157,15 @@ async def get_or_load_store_brand_cards(page, store_key: str, base_domain: str, 
         return collected
 
 
-def _is_new_store_page_match(brand: str, title: str, h1_text: str, page_title: str, page_url: str, target_conc: str | None = None) -> bool:
+def _is_new_store_page_match(
+    brand: str,
+    title: str,
+    h1_text: str,
+    page_title: str,
+    page_url: str,
+    target_conc: str | None = None,
+    target_gender: str | None = None,
+) -> bool:
     combined_header = f"{h1_text or ''} {page_title or ''}".strip()
     low_h = combined_header.lower()
     if not combined_header or "404" in (h1_text or "") or "страница не найдена" in low_h:
@@ -2036,13 +2174,26 @@ def _is_new_store_page_match(brand: str, title: str, h1_text: str, page_title: s
         return False
     latin_header = (page_title or "").split(" - ")[0].split(" — ")[0].strip()
     raw_h1 = f"{brand} {h1_text or ''} {latin_header}".strip()
+    # Проверяем концентрацию ДО очистки русских слов, убирая только общий SEO-шум «купить духи»
+    eff_target_conc = target_conc or extract_concentration_group(title)
+    if eff_target_conc:
+        page_conc = extract_concentration_group(f"{h1_text or ''} {latin_header} {page_url}")
+        if page_conc and page_conc != eff_target_conc:
+            return False
     clean_h1 = re.sub(
-        r"(?i)(?:есть\s+)?пробник\w*(?:\s+духов)?|отливант\w*|распив\w*|тестер\w*|купить\s+духи|оригинальная\s+парфюмерия|женск\w+|мужск\w+|туалетная\s+вода|парфюмерная\s+вода|духи|одеколон|аллюрпарфюм|арома-бутик|aroma-butik",
+        r"(?i)(?:есть\s+)?пробник\w*(?:\s+духов)?|отливант\w*|распив\w*|тестер\w*|купить\s+духи|оригинальная\s+парфюмерия|аллюрпарфюм|арома-бутик|aroma-butik",
         " ",
         raw_h1,
     )
-    url_slug_only = page_url.split("?")[0].rstrip("/").split("/")[-1].replace(".html", "")
-    return is_strict_match(clean_h1, brand, title, url_slug_only, check_flankers=True, target_conc=None)
+    return is_strict_match(
+        clean_h1,
+        brand,
+        title,
+        page_url,
+        check_flankers=True,
+        target_conc=eff_target_conc,
+        target_gender=target_gender,
+    )
 
 
 def _fetch_allure_xml_via_relay(xml_url: str) -> str:
@@ -2116,13 +2267,21 @@ def load_allureparfum_sitemap_index() -> int:
         return 0
 
 
-def lookup_allureparfum_sitemap_urls(brand: str, title: str, direct_urls: list[str]) -> list[tuple[str, str]]:
-    """Быстрый поиск точной карточки AllureParfum в предзагруженном sitemap.xml."""
+def lookup_allureparfum_sitemap_urls(
+    brand: str,
+    title: str,
+    direct_urls: list[str],
+    target_conc: str | None = None,
+    target_gender: str | None = None,
+) -> list[tuple[str, str]]:
+    """Быстрый поиск точной карточки AllureParfum в предзагруженном sitemap.xml с проверкой пола и концентрации."""
     matched: list[tuple[str, str]] = []
-    # 1. Точное попадание по предсказуемым URL
+    # 1. Точное попадание по предсказуемым URL (с защитой по полу/концентрации/фланкерам)
     for du in direct_urls:
         if du in ALLURE_SITEMAP_URLS:
-            matched.append((du, f"{brand} {title}"))
+            slug_words = du.rsplit("/", 1)[-1].replace(".html", "").replace("-", " ")
+            if is_strict_match(f"{brand} {slug_words}", brand, title, du, check_flankers=True, target_conc=target_conc, target_gender=target_gender):
+                matched.append((du, f"{brand} {title}"))
     if matched:
         return matched[:2]
     # 2. Поиск по слагу бренда в индексе sitemap
@@ -2142,7 +2301,7 @@ def lookup_allureparfum_sitemap_urls(brand: str, title: str, direct_urls: list[s
     for u in cand_pool:
         slug_part = u.rsplit("/", 1)[-1].replace(".html", "")
         slug_words = slug_part.replace("-", " ")
-        if is_strict_match(f"{brand} {slug_words}", brand, title, slug_part, check_flankers=True, target_conc=None):
+        if is_strict_match(f"{brand} {slug_words}", brand, title, u, check_flankers=True, target_conc=target_conc, target_gender=target_gender):
             if all(u != ex_u for ex_u, _ in matched):
                 matched.append((u, f"{brand} {slug_words}"))
                 if len(matched) >= 2:
@@ -2150,15 +2309,22 @@ def lookup_allureparfum_sitemap_urls(brand: str, title: str, direct_urls: list[s
     return matched
 
 
-async def _collect_new_store_candidate_urls(page, store_cfg: dict, brand: str, title: str) -> list[tuple[str, str]]:
+async def _collect_new_store_candidate_urls(
+    page,
+    store_cfg: dict,
+    brand: str,
+    title: str,
+    target_conc: str | None = None,
+    target_gender: str | None = None,
+) -> list[tuple[str, str]]:
     store_key = store_cfg.get("key") or ""
     base_domain = store_cfg["base"]
     candidate_urls: list[tuple[str, str]] = []
 
     # 0. Для AllureParfum: если загружен официальный sitemap.xml, идём ТОЛЬКО по реально существующим URL (0 лишних 404/403!)
-    direct_urls = build_direct_store_product_urls(store_key, base_domain, brand, title)
+    direct_urls = build_direct_store_product_urls(store_key, base_domain, brand, title, target_gender=target_gender)
     if store_key == "allureparfum" and ALLURE_SITEMAP_READY:
-        return lookup_allureparfum_sitemap_urls(brand, title, direct_urls)
+        return lookup_allureparfum_sitemap_urls(brand, title, direct_urls, target_conc=target_conc, target_gender=target_gender)
 
     # 1. Прямые предсказуемые URL карточки (мгновенное попадание в карточку за 1 шаг без лишних переходов!)
     for direct_u in direct_urls:
@@ -2175,9 +2341,8 @@ async def _collect_new_store_candidate_urls(page, store_cfg: dict, brand: str, t
             " ",
             cand["text"],
         )
-        href_slug = cand["href"].split("?")[0].rstrip("/").split("/")[-1].replace(".html", "")
-        if is_strict_match(f"{brand} {cleaned_cand_text}", brand, title, href_slug, check_flankers=True, target_conc=None):
-            full_u = urljoin(base_domain, cand["href"].split("?")[0])
+        full_u = urljoin(base_domain, cand["href"].split("?")[0])
+        if is_strict_match(f"{brand} {cleaned_cand_text}", brand, title, full_u, check_flankers=True, target_conc=target_conc, target_gender=target_gender):
             if all(full_u != u for u, _ in candidate_urls):
                 candidate_urls.insert(0, (full_u, cand["text"]))
 
@@ -3167,7 +3332,7 @@ async def _get_discenter_brand_products(brand: str) -> list[dict]:
             soup = BeautifulSoup(html, "html.parser")
             for a in soup.select("a[href]"):
                 href = (a.get("href") or "").strip()
-                m = re.search(r"(?:^|/)(\d+)-(?:women|man)-([a-z0-9-]+)\.htm$", href, re.IGNORECASE)
+                m = re.search(r"(?:^|/)(\d+)-(women|man)-([a-z0-9-]+)\.htm$", href, re.IGNORECASE)
                 if not m:
                     continue
                 full_u = urljoin("https://www.discenter.ru/", href)
@@ -3175,7 +3340,7 @@ async def _get_discenter_brand_products(brand: str) -> list[dict]:
                     continue
                 seen_u.add(full_u)
                 txt = a.get_text(" ", strip=True)
-                products.append({"url": full_u, "text": txt, "slug": m.group(2)})
+                products.append({"url": full_u, "text": txt, "slug": m.group(3), "url_gender": m.group(2).lower()})
         DISCENTER_BRAND_PRODUCTS_CACHE[b_key] = products
         return products
 
@@ -3185,24 +3350,27 @@ async def parse_discenter(
     title: str,
     known_url: str | None = None,
     target_conc: str | None = None,
+    target_gender: str | None = None,
 ) -> tuple[str, list[dict], dict | None, list[dict]]:
     """
     Молниеносный парсер Discenter.ru через прямой HTTP (без браузера, без прокси, без Qrator):
-    1) Если есть сохранённый known_url -> открывает карточку за 1 запрос (~0.3с);
-    2) Иначе находит точную карточку в кэшированном каталоге бренда и парсит живую таблицу ЦЕНЫ.
+    1) Если есть сохранённый known_url (прошедший проверку пола/фланкеров/концентрации) -> открывает за 1 запрос (~0.3с);
+    2) Иначе находит точную карточку в кэшированном каталоге бренда, проверяет H1/<title> и парсит живую таблицу ЦЕНЫ.
     """
     try:
         candidate_urls: list[str] = []
         if known_url and "discenter.ru" in known_url and known_url.endswith(".htm"):
-            candidate_urls.append(known_url.split("?")[0])
+            clean_ku = known_url.split("?")[0]
+            if is_strict_match(brand, brand, title, clean_ku, check_flankers=True, target_conc=target_conc, target_gender=target_gender):
+                candidate_urls.append(clean_ku)
 
         brand_prods = await _get_discenter_brand_products(brand)
         for prod in brand_prods:
             p_txt = prod["text"]
-            p_slug = prod["slug"]
-            if is_strict_match(f"{brand} {p_txt}", brand, title, p_slug, check_flankers=True, target_conc=target_conc):
-                if prod["url"] not in candidate_urls:
-                    candidate_urls.append(prod["url"])
+            p_url = prod["url"]
+            if is_strict_match(f"{brand} {p_txt}", brand, title, p_url, check_flankers=True, target_conc=target_conc, target_gender=target_gender):
+                if p_url not in candidate_urls:
+                    candidate_urls.append(p_url)
 
         if not candidate_urls:
             # Если индекс бренда вообще не загрузился из-за сбоя сети — не стираем БД
@@ -3223,6 +3391,21 @@ async def parse_discenter(
                 continue
             saw_valid = True
             base_u = final_u.split("?")[0]
+            soup_d = BeautifulSoup(html, "html.parser")
+            h1_el = soup_d.find("h1")
+            h1_t = h1_el.get_text(" ", strip=True) if h1_el else ""
+            t_el = soup_d.find("title")
+            doc_t = t_el.get_text(" ", strip=True) if t_el else ""
+            if not is_strict_match(
+                f"{brand} {h1_t} {doc_t}",
+                brand,
+                title,
+                base_u,
+                check_flankers=True,
+                target_conc=target_conc,
+                target_gender=target_gender,
+            ):
+                continue
             offers = extract_discenter_offers_from_html(html, base_u)
             if offers:
                 return STATUS_FOUND, offers, extract_pyramid_from_html(html), []
@@ -3242,6 +3425,7 @@ async def parse_aromabutik_or_orental(
     title: str,
     known_url: str | None = None,
     target_conc: str | None = None,
+    target_gender: str | None = None,
 ) -> tuple[str, list[dict], dict | None, list[dict]]:
     """
     Диспетчер трёх новых магазинов с индивидуальной логикой для каждого:
@@ -3253,9 +3437,10 @@ async def parse_aromabutik_or_orental(
     try:
         candidate_urls: list[tuple[str, str]] = []
         if known_url and known_url.startswith("http") and "/search" not in known_url:
-            candidate_urls.append((known_url, ""))
+            if is_strict_match(brand, brand, title, known_url, check_flankers=True, target_conc=target_conc, target_gender=target_gender):
+                candidate_urls.append((known_url, ""))
 
-        found_cands = await _collect_new_store_candidate_urls(page, store_cfg, brand, title)
+        found_cands = await _collect_new_store_candidate_urls(page, store_cfg, brand, title, target_conc=target_conc, target_gender=target_gender)
         for u, txt in found_cands:
             if all(u != ex_u for ex_u, _ in candidate_urls):
                 candidate_urls.append((u, txt))
@@ -3287,7 +3472,7 @@ async def parse_aromabutik_or_orental(
                         saw_antibot_challenge = True
                         break
                     saw_valid_store_page = True
-                    if not _is_new_store_page_match(brand, title, h1_t, doc_t, final_u, target_conc=target_conc):
+                    if not _is_new_store_page_match(brand, title, h1_t, doc_t, final_u, target_conc=target_conc, target_gender=target_gender):
                         continue
                     base_u = final_u.split("?")[0]
                     h_offers = extract_multi_row_store_offers_from_html(h_html, store_name, base_u)
@@ -3322,7 +3507,7 @@ async def parse_aromabutik_or_orental(
                         saw_antibot_challenge = True
                         continue
                     saw_valid_store_page = True
-                    if not _is_new_store_page_match(brand, title, h1_t, doc_t, final_u, target_conc=target_conc):
+                    if not _is_new_store_page_match(brand, title, h1_t, doc_t, final_u, target_conc=target_conc, target_gender=target_gender):
                         continue
                     base_u = final_u.split("?")[0]
                     h_offers = extract_multi_row_store_offers_from_html(h_html, store_name, base_u)
@@ -3402,7 +3587,7 @@ async def parse_aromabutik_or_orental(
                     break
                 continue
             saw_valid_store_page = True
-            if not _is_new_store_page_match(brand, title, h1_text, doc_title, page.url, target_conc=target_conc):
+            if not _is_new_store_page_match(brand, title, h1_text, doc_title, page.url, target_conc=target_conc, target_gender=target_gender):
                 print(f"    ℹ️ [{store_name}] Пропуск URL {product_url} (H1='{h1_text[:45]}', title='{doc_title[:45]}', preview='{body_snip[:70]}')")
                 continue
 
@@ -4015,7 +4200,9 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
         perfume_id = perfume["id"]
         brand = (perfume.get("brand") or "").strip()
         title = (perfume.get("title") or "").strip()
-        target_conc = extract_concentration_group(title)
+        target_gender = (perfume.get("gender") or "").strip() or None
+        db_conc = (perfume.get("concentration") or "").strip()
+        target_conc = extract_concentration_group(title) or extract_concentration_group(db_conc)
 
         _, _, clean_query = get_core_search_data(brand, title)
         encoded_plus = quote_plus(clean_query)
@@ -4041,7 +4228,7 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
                 existing_store_names.add(s_name)
             s_url = (row.get("store_url") or "").strip()
             if s_name and s_url.startswith("http"):
-                if is_strict_match(brand, brand, title, s_url, check_flankers=True, target_conc=target_conc):
+                if is_strict_match(brand, brand, title, s_url, check_flankers=True, target_conc=target_conc, target_gender=target_gender):
                     known_urls[s_name] = s_url
                 else:
                     bad_url_stores.add(s_name)
@@ -4125,30 +4312,30 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
             try:
                 if st_key == "discenter":
                     ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_discenter(
-                        brand, title, known_urls.get(st_title), target_conc=target_conc
+                        brand, title, known_urls.get(st_title), target_conc=target_conc, target_gender=target_gender
                     )
                     if ext_status == STATUS_NOT_FOUND and known_urls.get(st_title):
                         ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_discenter(
-                            brand, title, None, target_conc=target_conc
+                            brand, title, None, target_conc=target_conc, target_gender=target_gender
                         )
                 elif st_key == "allureparfum" and ALLURE_SEMAPHORE is not None:
                     async with ALLURE_SEMAPHORE:
                         ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_aromabutik_or_orental(
-                            page, ext_st, brand, title, known_urls.get(st_title), target_conc=target_conc
+                            page, ext_st, brand, title, known_urls.get(st_title), target_conc=target_conc, target_gender=target_gender
                         )
                         if ext_status == STATUS_NOT_FOUND and known_urls.get(st_title):
                             ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_aromabutik_or_orental(
-                                page, ext_st, brand, title, None, target_conc=target_conc
+                                page, ext_st, brand, title, None, target_conc=target_conc, target_gender=target_gender
                             )
                         if ext_status != STATUS_NOT_FOUND or not ALLURE_SITEMAP_READY:
                             await asyncio.sleep(random.uniform(1.0, 1.8))
                 else:
                     ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_aromabutik_or_orental(
-                        page, ext_st, brand, title, known_urls.get(st_title), target_conc=target_conc
+                        page, ext_st, brand, title, known_urls.get(st_title), target_conc=target_conc, target_gender=target_gender
                     )
                     if ext_status == STATUS_NOT_FOUND and known_urls.get(st_title):
                         ext_status, ext_offers, ext_pyramid, ext_reviews = await parse_aromabutik_or_orental(
-                            page, ext_st, brand, title, None, target_conc=target_conc
+                            page, ext_st, brand, title, None, target_conc=target_conc, target_gender=target_gender
                         )
                 record_store_status(st_key, ext_status)
                 if ext_status == STATUS_FOUND:
@@ -4730,7 +4917,7 @@ def fetch_all_perfumes_from_db(start_offset: int = 0, max_batch: int = 0) -> lis
     while True:
         res = safe_db(
             supabase.table("perfumes")
-            .select("id, title, brand, price")
+            .select("id, title, brand, price, gender, concentration")
             .order("id")
             .range(offset, offset + step - 1)
         )
@@ -4810,15 +4997,15 @@ async def main():
 
     raw_search = " ".join(args.query).strip()
     search_filter = re.sub(r"\s+", " ", raw_search).strip()
-    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v78.5 ({workers_cnt} потока{proxy_label})...")
+    print(f"🚀 ЗАПУСК СИНХРОНИЗАЦИИ v79.0 ({workers_cnt} потока{proxy_label})...")
 
     perfumes = []
     if search_filter:
         print(f"⚡ Умный поиск «{search_filter}» в базе данных...")
         query_words = normalize_text(search_filter).split()
         longest_word = max(query_words, key=len) if query_words else search_filter
-        res_t = safe_db(supabase.table("perfumes").select("id, title, brand, price, top_notes, heart_notes, base_notes").ilike("title", f"%{longest_word}%"))
-        res_b = safe_db(supabase.table("perfumes").select("id, title, brand, price, top_notes, heart_notes, base_notes").ilike("brand", f"%{longest_word}%"))
+        res_t = safe_db(supabase.table("perfumes").select("id, title, brand, price, gender, concentration, top_notes, heart_notes, base_notes").ilike("title", f"%{longest_word}%"))
+        res_b = safe_db(supabase.table("perfumes").select("id, title, brand, price, gender, concentration, top_notes, heart_notes, base_notes").ilike("brand", f"%{longest_word}%"))
 
         candidates = []
         seen_ids = set()
