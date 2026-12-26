@@ -1,0 +1,70 @@
+name: Diagnose Catalog Health
+
+on:
+  workflow_dispatch:
+    inputs:
+      check_images:
+        description: "Проверять доступность всех 13k картинок по HTTP? (добавляет ~2-3 мин)"
+        required: true
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+      fix_prices:
+        description: "Автоматически синхронизировать рассинхронизированные perfumes.price?"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      fix_gender:
+        description: "Автоматически исправить очевидные ошибки пола (Woman/Pour Homme != gender)?"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install supabase
+
+      - name: Run catalog health diagnostics
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          FLAGS=""
+          if [ "${{ github.event.inputs.check_images }}" = "true" ]; then
+            FLAGS="$FLAGS --check-images"
+          fi
+          if [ "${{ github.event.inputs.fix_prices }}" = "true" ]; then
+            FLAGS="$FLAGS --fix-prices"
+          fi
+          if [ "${{ github.event.inputs.fix_gender }}" = "true" ]; then
+            FLAGS="$FLAGS --fix-gender"
+          fi
+          python -u diagnose_catalog_health.py $FLAGS --out catalog_health_report.csv
+
+      - name: Upload health report CSV
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: catalog-health-report-csv
+          path: catalog_health_report.csv
+          if-no-files-found: ignore
