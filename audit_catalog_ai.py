@@ -276,7 +276,7 @@ def fetch_all_prices() -> list[dict]:
 # =====================================================================
 # 4. GEMINI API (ГРУППОВОЙ СУДЬЯ ДЛЯ ДУБЛЕЙ + ОДИНОЧНЫЙ СУДЬЯ)
 # =====================================================================
-def call_gemini_json(prompt: str, api_key: str, model: str = "gemini-2.5-flash-lite", retries: int = 4):
+def call_gemini_json(prompt: str, api_key: str, model: str = "gemini-3.5-flash-lite", retries: int = 4):
     """Вызов Gemini REST API с авто-повторами при 429/503 (для бесплатного тарифа AI Studio)."""
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(api_key)}"
     body = json.dumps({
@@ -326,7 +326,7 @@ def call_gemini_json(prompt: str, api_key: str, model: str = "gemini-2.5-flash-l
 def judge_duplicate_url_groups(
     groups: list[dict],
     api_key: str,
-    model: str = "gemini-2.5-flash-lite",
+    model: str = "gemini-3.5-flash-lite",
 ) -> list[dict]:
     """
     Для каждой дублированной ссылки (прилипшей к 2+ разным ароматам) определяет,
@@ -350,7 +350,7 @@ def judge_duplicate_url_groups(
 def judge_single_rows(
     items: list[dict],
     api_key: str,
-    model: str = "gemini-2.5-flash-lite",
+    model: str = "gemini-3.5-flash-lite",
 ) -> list[dict]:
     """Проверяет одиночные подозрительные строки (фланкер в URL, ценовой выброс, BAD_PRODUCT_URL)."""
     payload_items = [
@@ -417,7 +417,7 @@ def recalculate_perfume_min_prices(affected_perfume_ids: set[int]):
 def run_audit(
     output_csv: str = "audit_report.csv",
     use_gemini: bool = False,
-    gemini_model: str = "gemini-2.5-flash-lite",
+    gemini_model: str = "gemini-3.5-flash-lite",
     gemini_limit: int = 0,
     auto_fix: bool = False,
     min_confidence: int = 90,
@@ -636,6 +636,9 @@ def run_audit(
                     time.sleep(4.2)
                 except Exception as ai_err:
                     print(f"   ⚠️ Ошибка в пачке групп {i}: {ai_err}")
+                    if "HTTP 404" in str(ai_err) or "HTTP 401" in str(ai_err) or "HTTP 403" in str(ai_err):
+                        print("   🛑 Критическая ошибка API — останавливаем AI-проверку групп.")
+                        break
                     time.sleep(6.0)
 
             # --- 4B. ОДИНОЧНАЯ ПРОВЕРКА ОСТАЛЬНЫХ ПОДОЗРИТЕЛЬНЫХ СТРОК (НЕ ДУБЛЕЙ) ---
@@ -672,6 +675,9 @@ def run_audit(
                     time.sleep(4.2)
                 except Exception as ai_err:
                     print(f"   ⚠️ Ошибка в одиночной пачке {i}: {ai_err}")
+                    if "HTTP 404" in str(ai_err) or "HTTP 401" in str(ai_err) or "HTTP 403" in str(ai_err):
+                        print("   🛑 Критическая ошибка API — останавливаем одиночную AI-проверку.")
+                        break
                     time.sleep(6.0)
 
             print("\n" + "=" * 68)
@@ -725,7 +731,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Аудит базы ароматов Sillage v2.0 (групповой Gemini AI-судья)")
     parser.add_argument("--output", type=str, default="audit_report.csv", help="Путь к CSV-отчёту")
     parser.add_argument("--use-gemini", action="store_true", help="Подключить Gemini API для AI-модерации")
-    parser.add_argument("--model", type=str, default="gemini-2.5-flash-lite", help="Модель Gemini API")
+    parser.add_argument("--model", type=str, default="gemini-3.5-flash-lite", help="Модель Gemini API")
     parser.add_argument("--gemini-limit", type=int, default=0, help="Лимит групп/строк для Gemini (0 = все)")
     parser.add_argument("--auto-fix", action="store_true", help="Автоматически удалять подтверждённые AI кривые ссылки и пересчитывать цены")
     parser.add_argument("--min-confidence", type=int, default=90, help="Минимальная уверенность Gemini для удаления (по умолчанию 90)")
