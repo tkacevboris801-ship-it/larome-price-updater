@@ -1,0 +1,75 @@
+name: Deduplicate Perfumes Catalog
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Реально склеить и удалить дубли? (false = только отчёт dry-run)"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      include_empty_conc:
+        description: "Склеивать также пары, где у одной карточки пустая концентрация?"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      brand:
+        description: "Проверить только один бренд (оставь пустым для всей базы)"
+        required: false
+        default: ""
+        type: string
+      limit:
+        description: "Лимит групп для пробного запуска (0 = без лимита)"
+        required: false
+        default: "0"
+        type: string
+
+jobs:
+  deduplicate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install supabase
+
+      - name: Run catalog deduplication
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          FLAGS=""
+          if [ "${{ github.event.inputs.apply }}" = "true" ]; then
+            FLAGS="$FLAGS --apply"
+          fi
+          if [ "${{ github.event.inputs.include_empty_conc }}" = "true" ]; then
+            FLAGS="$FLAGS --include-empty-conc"
+          fi
+          if [ -n "${{ github.event.inputs.brand }}" ]; then
+            FLAGS="$FLAGS --brand \"${{ github.event.inputs.brand }}\""
+          fi
+          if [ "${{ github.event.inputs.limit }}" != "0" ] && [ -n "${{ github.event.inputs.limit }}" ]; then
+            FLAGS="$FLAGS --limit ${{ github.event.inputs.limit }}"
+          fi
+          eval python -u deduplicate_perfumes.py $FLAGS --out dedup_report.csv
+
+      - name: Upload dedup report CSV
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dedup-report-csv
+          path: dedup_report.csv
+          if-no-files-found: ignore
