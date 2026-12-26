@@ -5,6 +5,12 @@ import os
 import re
 import ssl
 import statistics
+import sys
+
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
 import time
 import unicodedata
 import urllib.error
@@ -312,7 +318,7 @@ def call_gemini_json(prompt: str, api_key: str, model: str = "gemini-3.5-flash-l
             except Exception:
                 pass
             if he.code in (429, 500, 503):
-                wait_s = 8 * (attempt + 1)
+                wait_s = 5 * (attempt + 1)
                 print(f"   ⏳ Лимит/таймаут Gemini ({he.code}), ждём {wait_s} сек...")
                 time.sleep(wait_s)
                 continue
@@ -592,7 +598,7 @@ def run_audit(
                 dup_groups_payload = dup_groups_payload[:gemini_limit]
 
             print(f"\n🤖 [4A] Групповой AI-судья ({gemini_model}): проверяем {len(dup_groups_payload)} групп дублированных URL...")
-            group_batch_size = 22
+            group_batch_size = 35
             for i in range(0, len(dup_groups_payload), group_batch_size):
                 batch = dup_groups_payload[i : i + group_batch_size]
                 try:
@@ -633,13 +639,13 @@ def run_audit(
                                     obj["ai_reason"] = reason_ru
                                     rows_to_delete[r["id"]] = obj
                     print(f"   ✅ Групп проверено: {min(i + group_batch_size, len(dup_groups_payload))}/{len(dup_groups_payload)}")
-                    time.sleep(4.2)
+                    time.sleep(2.0)
                 except Exception as ai_err:
                     print(f"   ⚠️ Ошибка в пачке групп {i}: {ai_err}")
                     if "HTTP 404" in str(ai_err) or "HTTP 401" in str(ai_err) or "HTTP 403" in str(ai_err):
                         print("   🛑 Критическая ошибка API — останавливаем AI-проверку групп.")
                         break
-                    time.sleep(6.0)
+                    time.sleep(3.0)
 
             # --- 4B. ОДИНОЧНАЯ ПРОВЕРКА ОСТАЛЬНЫХ ПОДОЗРИТЕЛЬНЫХ СТРОК (НЕ ДУБЛЕЙ) ---
             non_dup_issues = [it for it in issues if "DUPLICATE_URL" not in it["issue_type"]]
@@ -647,7 +653,7 @@ def run_audit(
                 non_dup_issues = non_dup_issues[:gemini_limit]
 
             print(f"\n🤖 [4B] Одиночный AI-судья ({gemini_model}): проверяем {len(non_dup_issues)} фланкеров и ценовых выбросов...")
-            single_batch_size = 30
+            single_batch_size = 45
             for i in range(0, len(non_dup_issues), single_batch_size):
                 batch = non_dup_issues[i : i + single_batch_size]
                 try:
@@ -672,13 +678,13 @@ def run_audit(
                             obj["ai_verdict"] = "UNCERTAIN"
                             rows_uncertain += 1
                     print(f"   ✅ Одиночных проверено: {min(i + single_batch_size, len(non_dup_issues))}/{len(non_dup_issues)}")
-                    time.sleep(4.2)
+                    time.sleep(2.0)
                 except Exception as ai_err:
                     print(f"   ⚠️ Ошибка в одиночной пачке {i}: {ai_err}")
                     if "HTTP 404" in str(ai_err) or "HTTP 401" in str(ai_err) or "HTTP 403" in str(ai_err):
                         print("   🛑 Критическая ошибка API — останавливаем одиночную AI-проверку.")
                         break
-                    time.sleep(6.0)
+                    time.sleep(3.0)
 
             print("\n" + "=" * 68)
             print(f"🤖 ИТОГИ AI-МОДЕРАЦИИ (порог уверенности >= {min_confidence}%):")
