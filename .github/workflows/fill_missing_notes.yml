@@ -1,0 +1,70 @@
+name: Fill Missing Perfume Notes (XML + Gemini)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Реально записать пирамиды нот в Supabase? (false = только отчёт dry-run)"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      include_partial:
+        description: "Дополнять также частичные пирамиды (1-2 яруса)?"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      model:
+        description: "Модель Gemini API"
+        required: true
+        default: "gemini-2.5-flash"
+        type: string
+      min_confidence:
+        description: "Минимальная уверенность Gemini (0-100)"
+        required: true
+        default: "80"
+        type: string
+
+jobs:
+  fill-notes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install supabase
+
+      - name: Run missing notes backfill
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          FLAGS="--model ${{ github.event.inputs.model }} --min-confidence ${{ github.event.inputs.min_confidence }}"
+          if [ "${{ github.event.inputs.apply }}" = "true" ]; then
+            FLAGS="$FLAGS --apply"
+          fi
+          if [ "${{ github.event.inputs.include_partial }}" = "true" ]; then
+            FLAGS="$FLAGS --include-partial"
+          fi
+          python -u fill_missing_notes.py $FLAGS --out missing_notes_report.csv
+
+      - name: Upload missing notes report CSV
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: missing-notes-report-csv
+          path: missing_notes_report.csv
+          if-no-files-found: ignore
