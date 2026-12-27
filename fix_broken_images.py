@@ -15,6 +15,20 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(line_buffering=True)
 
 
+
+def safe_db(query_builder, retries: int = 4):
+    last_err = None
+    for attempt in range(retries):
+        try:
+            return query_builder.execute()
+        except Exception as e:
+            last_err = e
+            if attempt == retries - 1:
+                print(f"⚠️ Ошибка запроса к БД: {last_err}")
+                return None
+            time.sleep(1.2 * (attempt + 1))
+    return None
+
 IMAGE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
@@ -85,7 +99,7 @@ def fetch_all_perfumes() -> list[dict]:
     offset = 0
     step = 1000
     while True:
-        res = imp.safe_db(
+        res = safe_db(
             imp.supabase.table("perfumes")
             .select("id, brand, title, image_url")
             .order("id")
@@ -122,7 +136,7 @@ def build_feed_image_index() -> dict[str, tuple[str, str]]:
                     pic = (off.get("image_url") or "").strip()
                     if not pic.startswith("http"):
                         continue
-                    k1, k2, k3 = imp.make_dedup_keys(off["brand"], off["title"])
+                    k1, k2, k3 = imp.build_dedup_keys(off["brand"], off["title"])
                     for k in (k1, k2, k3):
                         if not k:
                             continue
@@ -190,7 +204,7 @@ def main():
     store_urls_by_pid: dict[str, list[str]] = defaultdict(list)
     for i in range(0, len(broken_pids), 50):
         chunk = broken_pids[i : i + 50]
-        res = imp.safe_db(
+        res = safe_db(
             imp.supabase.table("perfume_prices")
             .select("perfume_id, store_name, store_url")
             .in_("perfume_id", chunk)
@@ -215,7 +229,7 @@ def main():
         source = ""
 
         # Источник 1: XML-фиды
-        k1, k2, k3 = imp.make_dedup_keys(brand, title)
+        k1, k2, k3 = imp.build_dedup_keys(brand, title)
         for k in (k1, k2, k3):
             if k and k in feed_img_idx:
                 cand_u, st_name = feed_img_idx[k]
@@ -268,7 +282,7 @@ def main():
 
     updated = 0
     for p, _, new_u, _ in fixed_candidates:
-        res = imp.safe_db(imp.supabase.table("perfumes").update({"image_url": new_u}).eq("id", p["id"]))
+        res = safe_db(imp.supabase.table("perfumes").update({"image_url": new_u}).eq("id", p["id"]))
         if res is not None:
             updated += 1
     print(f"\n🎉 ГОТОВО! Обновлено живых картинок в perfumes: {updated}/{len(fixed_candidates)}")
