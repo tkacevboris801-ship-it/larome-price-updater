@@ -1,5 +1,6 @@
 import argparse
 import csv
+import html
 import json
 import os
 import re
@@ -102,20 +103,32 @@ def is_notes_empty(val) -> bool:
     return True
 
 
+MARKETING_JUNK_SUBSTRS = (
+    "бренд", "парфюмери", "коллекци", "флакон", "вдохновл", "создан",
+    "композиц", "аромат ", "итальянск", "французск", "художествен",
+    "ndash", "mdash", "nbsp", "quot",
+)
+
+
 def clean_note_name(raw: str) -> str:
-    s = re.sub(r"<[^>]+>", " ", str(raw or ""))
+    s = html.unescape(str(raw or ""))
+    s = re.sub(r"<[^>]+>", " ", s)
     s = re.sub(r"\([^)]*\)", " ", s)
+    # Отсекаем приклеенный текст после тире/двоеточия/переноса
+    s = re.split(r"\s+[–—-]\s+|\s*[:\r\n]", s)[0]
     s = re.sub(r"\s+", " ", s).strip(" \t\r\n.,;:!?'\"«»-–—•*")
     if not s:
         return ""
     low = s.lower()
     if low in BAD_NOTE_VALUES:
         return ""
-    if len(s) < 2 or len(s) > 45:
+    if any(m in low for m in MARKETING_JUNK_SUBSTRS):
         return ""
-    if len(s.split()) > 5:
+    if len(s) < 2 or len(s) > 38:
         return ""
-    if re.search(r"https?://|www\.|\d{3,}", low):
+    if len(s.split()) > 4:
+        return ""
+    if re.search(r"https?://|www\.|\d{3,}|&[a-z]+", low):
         return ""
     return s[0].upper() + s[1:]
 
@@ -144,7 +157,7 @@ def extract_pyramid_from_text(text: str) -> dict[str, list[str]]:
     if not text or len(text) < 15:
         return {"top_notes": [], "heart_notes": [], "base_notes": []}
 
-    clean = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    clean = html.unescape(re.sub(r"<br\s*/?>", "\n", text, flags=re.I))
     clean = re.sub(r"<[^>]+>", " ", clean)
     clean = re.sub(r"[ \t]+", " ", clean)
 
@@ -477,7 +490,7 @@ def main():
 
     mode_str = "APPLY (РЕАЛЬНОЕ ОБНОВЛЕНИЕ)" if args.apply else "DRY-RUN (ТОЛЬКО ОТЧЁТ)"
     scope_str = "ПУСТЫЕ + ЧАСТИЧНЫЕ" if args.include_partial else "ТОЛЬКО ПОЛНОСТЬЮ ПУСТЫЕ (0 нот)"
-    print(f"🌿 ЗАПУСК ДОЗАПОЛНЕНИЯ ПИРАМИД НОТ SILLAGE v1.0 | Режим: {mode_str} | Область: {scope_str}")
+    print(f"🌿 ЗАПУСК ДОЗАПОЛНЕНИЯ ПИРАМИД НОТ SILLAGE v1.1 | Режим: {mode_str} | Область: {scope_str}")
 
     perfumes = fetch_all_perfumes()
     print(f"📦 Загружено карточек из perfumes: {len(perfumes)}")
