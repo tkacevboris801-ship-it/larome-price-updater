@@ -14,6 +14,62 @@ import import_new_perfumes as imp
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(line_buffering=True)
 
+FALLBACK_FEEDS: list[tuple[str, str, list[str]]] = [
+    (
+        "goldapple",
+        "Золотое Яблоко",
+        [
+            os.environ.get("FEED_GOLDAPPLE_URL")
+            or "https://feeds.advcake.ru/feed/download/2e2663c5b495599ca2db246b946613ba?webmaster=3ab3ecf1"
+        ],
+    ),
+    (
+        "rivegauche",
+        "Рив Гош",
+        [
+            os.environ.get("FEED_RIVEGAUCHE_URL")
+            or "https://feeds.advcake.ru/feed/download/65f53094163e0b273b33cc81f7cba45c?webmaster=3ab3ecf1"
+        ],
+    ),
+    (
+        "letual",
+        "Л'Этуаль",
+        [
+            os.environ.get("FEED_LETUAL_URL_1")
+            or "https://partner.letu.ru/api/xmlfeeds/download/617e0269-d238-40ac-a27a-032a46094ea5.xml?alias=qjipu&erid=CQH36pWzJqMnsPNHTNbupG3xg8gP1faTUeG8zBjJHjTn1n",
+            os.environ.get("FEED_LETUAL_URL_2")
+            or "https://partner.letu.ru/api/xmlfeeds/download/4e266322-cc8f-4d55-aa55-33a61b55c287.xml?alias=qjipu&erid=",
+        ],
+    ),
+    (
+        "randewoo",
+        "Randewoo",
+        [
+            os.environ.get("FEED_RANDEWOO_URL")
+            or "https://export.gdeslon.ru/uploads/exports/b9576b2a66f014b0af2dae21a25a48d23cd34a5d.xml.zip"
+        ],
+    ),
+]
+
+BAD_IMAGE_PATTERNS = (
+    "letu-share",
+    "share.png",
+    "share.jpg",
+    "og-image",
+    "og_image",
+    "placeholder",
+    "no-image",
+    "no_image",
+    "noimage",
+    "default-image",
+    "/logo",
+    "favicon",
+)
+
+
+def is_placeholder_image_url(url: str) -> bool:
+    low = (url or "").lower()
+    return any(pat in low for pat in BAD_IMAGE_PATTERNS)
 
 
 def safe_db(query_builder, retries: int = 4):
@@ -29,6 +85,7 @@ def safe_db(query_builder, retries: int = 4):
             time.sleep(1.2 * (attempt + 1))
     return None
 
+
 IMAGE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
@@ -36,9 +93,11 @@ IMAGE_HEADERS = {
 
 
 def check_image_url(url: str, timeout: float = 8.0) -> tuple[str, bool, int, str]:
-    """Проверяет, что URL картинки реально отдаёт 200/206 и не является 404/битым."""
+    """Проверяет, что URL картинки реально отдаёт 200/206, не HTML и не заглушка сайта."""
     if not url or not url.startswith("http"):
         return url, False, 0, "empty"
+    if is_placeholder_image_url(url):
+        return url, False, 200, "placeholder"
     try:
         req = urllib.request.Request(url, headers=IMAGE_HEADERS, method="HEAD")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -69,7 +128,7 @@ def check_image_url(url: str, timeout: float = 8.0) -> tuple[str, bool, int, str
 
 
 def fetch_og_image_from_store_page(store_url: str, timeout: float = 10.0) -> str:
-    """Резервный способ: вытаскивает og:image со страницы магазина (например, Discenter / Оренталь)."""
+    """Резервный способ: вытаскивает og:image со страницы магазина (отбрасывая общие лого/заглушки)."""
     if not store_url or not store_url.startswith("http"):
         return ""
     try:
@@ -88,7 +147,9 @@ def fetch_og_image_from_store_page(store_url: str, timeout: float = 10.0) -> str
         if not m:
             m = re.search(r'<meta[^>]+content=["\'](https?://[^"\']+)["\'][^>]+property=["\']og:image["\']', html, re.I)
         if m:
-            return m.group(1).strip()
+            u = m.group(1).strip()
+            if u and not is_placeholder_image_url(u):
+                return u
     except Exception:
         pass
     return ""
@@ -122,19 +183,21 @@ def build_feed_image_index() -> dict[str, tuple[str, str]]:
     priority = {"Золотое Яблоко": 4, "Рив Гош": 3, "Л'Этуаль": 2, "Randewoo": 1}
     img_by_key: dict[str, tuple[str, str, int]] = {}
 
-    for _, store_name, feed_urls in imp.DEFAULT_FEEDS:
+    for _, store_name, feed_urls in FALLBACK_FEEDS:
         prio = priority.get(store_name, 1)
         for feed_url in feed_urls:
+            feed_url = (feed_url or "").strip()
             if not feed_url:
                 continue
             xml_path = imp.download_feed_to_temp(feed_url, store_name)
             if not xml_path:
+                print(f"   ⚠️ [{store_name}] не удалось скачать фид")
                 continue
             added = 0
             try:
                 for off in imp.iter_xml_perfume_offers(xml_path, store_name):
                     pic = (off.get("image_url") or "").strip()
-                    if not pic.startswith("http"):
+                    if not pic.startswith("http") or is_placeholder_image_url(pic):
                         continue
                     k1, k2, k3 = imp.build_dedup_keys(off["brand"], off["title"])
                     for k in (k1, k2, k3):
@@ -155,25 +218,27 @@ def build_feed_image_index() -> dict[str, tuple[str, str]]:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Поиск и автоматическая замена битых картинок (404) в perfumes")
+    parser = argparse.ArgumentParser(description="Поиск и автоматическая замена битых картинок (404/заглушек) в perfumes")
     parser.add_argument("--apply", action="store_true", help="Реально обновить perfumes.image_url в Supabase (без флага — dry-run)")
     parser.add_argument("--workers", type=int, default=24, help="Число потоков проверки HTTP (по умолчанию 24)")
     parser.add_argument("--out", type=str, default="broken_images_report.csv", help="Файл CSV-отчёта")
     args = parser.parse_args()
 
     mode_str = "APPLY (РЕАЛЬНОЕ ОБНОВЛЕНИЕ)" if args.apply else "DRY-RUN (ТОЛЬКО ОТЧЁТ)"
-    print(f"🖼️ ЗАПУСК ПОЧИНКИ БИТЫХ КАРТИНОК SILLAGE v1.0 | Режим: {mode_str}")
+    print(f"🖼️ ЗАПУСК ПОЧИНКИ БИТЫХ КАРТИНОК SILLAGE v1.1 | Режим: {mode_str}")
 
     perfumes = fetch_all_perfumes()
     print(f"📦 Загружено карточек из perfumes: {len(perfumes)}")
 
-    # 1. Находим все битые URL картинок в 24 потока
+    # 1. Находим все битые URL картинок и заглушки в 24 потока
     by_url: dict[str, list[dict]] = defaultdict(list)
     broken_cards: list[tuple[dict, int, str]] = []
     for p in perfumes:
         img = (p.get("image_url") or "").strip()
         if not img.startswith("http"):
             broken_cards.append((p, 0, "empty"))
+        elif is_placeholder_image_url(img):
+            broken_cards.append((p, 200, "placeholder"))
         else:
             by_url[img].append(p)
 
@@ -190,7 +255,7 @@ def main():
             if checked % 2000 == 0 or checked == len(by_url):
                 print(f"   🖼️ Проверено: {checked}/{len(by_url)} (битых карточек: {len(broken_cards)})")
 
-    print(f"\n📊 Найдено карточек с битыми картинками: {len(broken_cards)}")
+    print(f"\n📊 Найдено карточек с битыми картинками/заглушками: {len(broken_cards)}")
     if not broken_cards:
         print("🎉 Все картинки в каталоге живые!")
         return
@@ -198,8 +263,9 @@ def main():
     # 2. Индексируем картинки из 4 официальных XML-фидов
     print("\n📡 Загружаем актуальные картинки из 4 официальных XML-фидов...")
     feed_img_idx = build_feed_image_index()
+    print(f"   ✅ Всего уникальных ключей картинок из фидов: {len(feed_img_idx)}")
 
-    # Подгружаем живые store_url из perfume_prices только для битых карточек (резервный источник og:image)
+    # Подгружаем живые store_url из perfume_prices только для битых карточек
     broken_pids = [str(p["id"]) for p, _, _ in broken_cards]
     store_urls_by_pid: dict[str, list[str]] = defaultdict(list)
     for i in range(0, len(broken_pids), 50):
@@ -216,7 +282,7 @@ def main():
                 store_urls_by_pid[str(r["perfume_id"])].append(su)
 
     # 3. Подбираем и проверяем живую замену для каждой битой карточки
-    fixed_candidates: list[tuple[dict, str, str, str]] = []  # (perfume, old_url, new_url, source)
+    fixed_candidates: list[tuple[dict, str, str, str]] = []
     unfixed: list[tuple[dict, int, str]] = []
 
     for p, code, err in broken_cards:
@@ -240,7 +306,7 @@ def main():
                         source = f"XML:{st_name}"
                         break
 
-        # Источник 2: og:image с живых страниц магазинов из perfume_prices
+        # Источник 2: og:image с живых страниц магазинов из perfume_prices (без заглушек!)
         if not new_url:
             for su in store_urls_by_pid.get(pid, [])[:3]:
                 og = fetch_og_image_from_store_page(su, timeout=8.0)
@@ -272,8 +338,8 @@ def main():
     print(f"💾 Отчёт сохранён в {args.out}")
 
     if fixed_candidates:
-        print("\n🔍 ПРИМЕРЫ НАЙДЕННЫХ ЗАМЕН (ТОП-20):")
-        for idx, (p, _, new_u, src) in enumerate(fixed_candidates[:20], 1):
+        print("\n🔍 ПРИМЕРЫ НАЙДЕННЫХ ЗАМЕН (ТОП-25):")
+        for idx, (p, _, new_u, src) in enumerate(fixed_candidates[:25], 1):
             print(f"   {idx}. {p.get('brand')} — {p.get('title')} [{src}] -> {new_u}")
 
     if not args.apply:
