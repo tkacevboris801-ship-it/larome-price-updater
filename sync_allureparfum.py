@@ -1,4 +1,5 @@
 import argparse
+import atexit
 import base64
 import gzip
 import json
@@ -16,6 +17,144 @@ import update_prices as up
 
 STORE_NAME = "AllureParfum"
 PROBE_URL = "https://allureparfum.ru/katalog/uniseks-parfyumeriya/mancera/mancera-eternal-wood.html"
+
+PW_SESSION = None
+
+
+class PlaywrightAllureSession:
+    """
+    Стандартная headless-сессия Playwright Chromium (без прокси) для загрузки JS-страниц allureparfum.ru.
+    1) Открывает страницу в браузере и дожидается стандартного редиректа/загрузки контента с cookie.
+    2) Дальше выполняет быстрые HTTP-запросы через context.request.get() с сохранённой сессией.
+    3) Если сервер снова вернул 503 — повторяет загрузку страницы в браузере для обновления сессии.
+    """
+
+    def __init__(self):
+        from playwright.sync_api import sync_playwright
+
+        self._pw_cm = sync_playwright()
+        self._pw = self._pw_cm.start()
+        self._browser = self._pw.chromium.launch(headless=True)
+        self._context = self._browser.new_context(
+            locale="ru-RU",
+            timezone_id="Europe/Moscow",
+            viewport={"width": 1366, "height": 768},
+        )
+        self._page = self._context.new_page()
+        self._page.route(
+            "**/*",
+            lambda route: route.abort()
+            if route.request.resource_type in ("image", "media", "font")
+            else route.continue_(),
+        )
+        self.ready = False
+
+    def _is_interstitial_html(self, status: int, body: str) -> bool:
+        low = (body or "")[:1500].lower()
+        if status in (403, 503):
+            return True
+        if len(body or "") < 12000 and any(
+            m in low for m in ("ddos-guard", "проверка вашего", "checking your browser")
+        ):
+            return True
+        return False
+
+    def warm_up(self, target_url: str = PROBE_URL, max_wait_sec: float = 20.0) -> tuple[int, str, str]:
+        """Открывает страницу в Chromium и ждёт завершения JS-редиректа/загрузки HTML."""
+        try:
+            resp = self._page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
+            code = resp.status if resp else 0
+            deadline = time.time() + max_wait_sec
+            while time.time() < deadline:
+                html = self._page.content()
+                if not self._is_interstitial_html(code, html) and (len(html) > 15000 or "<urlset" in html.lower()):
+                    self.ready = True
+                    return 200, self._page.url, html
+                time.sleep(1.5)
+                try:
+                    cur_html = self._page.content()
+                    if len(cur_html) > 15000 and not self._is_interstitial_html(200, cur_html):
+                        self.ready = True
+                        return 200, self._page.url, cur_html
+                except Exception:
+                    pass
+            final_html = self._page.content()
+            if len(final_html) > 15000 and not self._is_interstitial_html(200, final_html):
+                self.ready = True
+                return 200, self._page.url, final_html
+            return code or 503, self._page.url, final_html
+        except Exception as e:
+            return 0, target_url, f"__ERR__:{str(e)[:120]}"
+
+    def get(self, url: str, timeout_sec: float = 25.0, retry_browser: bool = True) -> tuple[int, str, str]:
+        """Быстрый HTTP GET через контекст браузера с активными cookie."""
+        try:
+            resp = self._context.request.get(
+                url,
+                timeout=int(timeout_sec * 1000),
+                headers={
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+                },
+            )
+            status = int(resp.status)
+            body = resp.text()
+            final_u = resp.url or url
+            if retry_browser and self._is_interstitial_html(status, body):
+                return self.warm_up(url, max_wait_sec=16.0)
+            return status, final_u, body
+        except Exception as e:
+            return 0, url, f"__ERR__:{str(e)[:120]}"
+
+    def close(self):
+        for fn in (
+            lambda: self._context.close(),
+            lambda: self._browser.close(),
+            lambda: self._pw.stop(),
+        ):
+            try:
+                fn()
+            except Exception:
+                pass
+
+
+def close_pw_session():
+    global PW_SESSION
+    if PW_SESSION is not None:
+        PW_SESSION.close()
+        PW_SESSION = None
+
+
+atexit.register(close_pw_session)
+
+
+def activate_playwright_fallback() -> bool:
+    """Поднимает headless Chromium для загрузки JS-страниц без прокси."""
+    global PW_SESSION
+    if PW_SESSION is not None and PW_SESSION.ready:
+        return True
+    print(f"🌐 [{STORE_NAME}] Переключаемся на headless Chromium (загрузка JS-страницы без прокси)...")
+    try:
+        PW_SESSION = PlaywrightAllureSession()
+        code, _, html = PW_SESSION.warm_up(PROBE_URL, max_wait_sec=22.0)
+        cookies = [c["name"] for c in PW_SESSION._context.cookies()]
+        print(f"🧪 [{STORE_NAME}] Chromium probe -> HTTP {code} ({len(html)} симв., cookies={len(cookies)})")
+        if code == 200 and len(html) > 15000:
+            print(f"✅ [{STORE_NAME}] Браузерная сессия готова! Продолжаем быстро через контекст Chromium.")
+            return True
+        close_pw_session()
+        return False
+    except Exception as e:
+        print(f"⚠️ [{STORE_NAME}] Не удалось запустить Playwright Chromium: {e}")
+        close_pw_session()
+        return False
+
+
+def allure_http_get(url: str, timeout_sec: float = 25.0) -> tuple[int, str, str]:
+    """Единый транспорт: если активна Playwright-сессия — идём через неё, иначе через Yandex Relay."""
+    if PW_SESSION is not None and PW_SESSION.ready:
+        return PW_SESSION.get(url, timeout_sec=timeout_sec)
+    return up._fetch_allure_page_via_relay_get(url, timeout_sec=timeout_sec)
 
 
 def _fetch_sitemap_locs_via_relay(sm_url: str, timeout_sec: float = 30.0) -> tuple[int, list[str]]:
@@ -125,7 +264,7 @@ def sync_perfume_min_price(perfume_id: str, old_price: int) -> int:
 
 def load_allure_sitemap_verbose() -> tuple[int, int]:
     """
-    Загружает sitemap AllureParfum (через Yandex Relay, а большие дочерние XML >3.5 МБ — напрямую с gzip).
+    Загружает sitemap AllureParfum (через Yandex Relay или активную Chromium-сессию).
     Возвращает (кол-во_ссылок, последний_http_код).
     """
     up.ALLURE_SITEMAP_READY = False
@@ -133,7 +272,7 @@ def load_allure_sitemap_verbose() -> tuple[int, int]:
     up.ALLURE_SITEMAP_BY_BRAND.clear()
 
     sitemap_candidates: list[str] = []
-    st_rob, _, rob_txt = up._fetch_allure_page_via_relay_get("https://allureparfum.ru/robots.txt", timeout_sec=20.0)
+    st_rob, _, rob_txt = allure_http_get("https://allureparfum.ru/robots.txt", timeout_sec=20.0)
     print(f"🔎 [{STORE_NAME}] robots.txt -> HTTP {st_rob} ({len(rob_txt)} симв.)")
     if st_rob == 200 and rob_txt and not rob_txt.startswith("__ERR__:"):
         for m in re.findall(r"^\s*Sitemap:\s*(https?://\S+)", rob_txt, flags=re.I | re.M):
@@ -150,7 +289,7 @@ def load_allure_sitemap_verbose() -> tuple[int, int]:
     chosen_u = ""
     for sm_url in sitemap_candidates:
         time.sleep(1.2)
-        st, _, body = up._fetch_allure_page_via_relay_get(sm_url, timeout_sec=25.0)
+        st, _, body = allure_http_get(sm_url, timeout_sec=25.0)
         last_code = st
         preview = body[:120].replace("\n", " ") if body else ""
         print(f"🔎 [{STORE_NAME}] {sm_url} -> HTTP {st} ({len(body)} симв.) | {preview}")
@@ -171,6 +310,14 @@ def load_allure_sitemap_verbose() -> tuple[int, int]:
         for sm_u in child_sitemaps[:15]:
             time.sleep(0.8)
             before_cnt = len(up.ALLURE_SITEMAP_URLS)
+            if PW_SESSION is not None and PW_SESSION.ready:
+                st_pw, _, pw_xml = PW_SESSION.get(sm_u, timeout_sec=30.0)
+                if st_pw == 200 and pw_xml and "<urlset" in pw_xml.lower():
+                    up._index_allure_sitemap_urls(pw_xml)
+                    added = len(up.ALLURE_SITEMAP_URLS) - before_cnt
+                    if added > 0:
+                        print(f"   ✅ {sm_u} (Chromium session, {len(pw_xml)//1024} КБ) -> +{added} товаров")
+                    continue
             st_c, locs = _fetch_sitemap_locs_via_relay(sm_u, timeout_sec=30.0)
             if st_c == 200 and locs:
                 up._index_allure_sitemap_urls("\n".join(f"<loc>{u}</loc>" for u in locs))
@@ -201,17 +348,17 @@ def fetch_allure_offers_for_perfume(
     target_gender: str | None = None,
 ) -> tuple[str, list[dict]]:
     """
-    Тихий однопоточный HTTP-запрос карточки AllureParfum через Yandex RU Relay.
+    Тихий однопоточный запрос карточки AllureParfum (через Yandex Relay или Chromium-сессию).
     Возвращает (status, offers): 'FOUND' | 'NOT_FOUND' | 'BLOCKED'.
     """
     saw_valid = False
     saw_blocked = False
 
     for product_url in candidate_urls[:2]:
-        h_code, final_u, h_html = up._fetch_allure_page_via_relay_get(product_url, timeout_sec=25.0)
+        h_code, final_u, h_html = allure_http_get(product_url, timeout_sec=25.0)
         if h_code in (429, 502, 503):
             time.sleep(random.uniform(5.0, 7.5))
-            h_code, final_u, h_html = up._fetch_allure_page_via_relay_get(product_url, timeout_sec=25.0)
+            h_code, final_u, h_html = allure_http_get(product_url, timeout_sec=25.0)
 
         if h_code in (404, 410):
             saw_valid = True
@@ -235,11 +382,11 @@ def fetch_allure_offers_for_perfume(
             if h_offers:
                 return up.STATUS_FOUND, h_offers
         elif h_code in (401, 403, 407, 429, 500, 502, 503):
-            print(f"    🛡️ [{STORE_NAME}] Relay HTTP {h_code} на {product_url}")
+            print(f"    🛡️ [{STORE_NAME}] HTTP {h_code} на {product_url}")
             saw_blocked = True
             break
         elif h_code == 0:
-            print(f"    ⚠️ [{STORE_NAME}] Ошибка релея на {product_url}: {h_html[:100]}")
+            print(f"    ⚠️ [{STORE_NAME}] Ошибка запроса на {product_url}: {h_html[:100]}")
             saw_blocked = True
             break
 
@@ -276,35 +423,41 @@ def main():
     up.ACTIVE_RU_RELAY_TOKEN = (os.environ.get("RU_RELAY_TOKEN") or "sillage_ru_2026").strip()
 
     print(
-        f"🌸 ЗАПУСК ТИХОЙ СИНХРОНИЗАЦИИ [{STORE_NAME}{shard_lbl}] (без Playwright)"
+        f"🌸 ЗАПУСК ТИХОЙ СИНХРОНИЗАЦИИ [{STORE_NAME}{shard_lbl}] v2.2 (Relay + Chromium fallback)"
         f"{' — тест: ' + search_filter if search_filter else ''}..."
     )
 
     # Небольшой разброс старта между шардами, чтобы не дёргать sitemap.xml в одну секунду
-    if total_shards > 1 and (shard_idx % 3) > 0:
-        stagger = (shard_idx % 3) * 5.0 + random.uniform(1.0, 3.0)
+    if total_shards > 1 and (shard_idx % 2) > 0:
+        stagger = 8.0 + random.uniform(2.0, 6.0)
         time.sleep(stagger)
 
-    # 1. Загружаем sitemap.xml с диагностикой и прямой догрузкой больших дочерних XML
+    # 1. Загружаем sitemap.xml через релей; при HTTP 503/403 автоматически переключаемся на headless Chromium
     sm_cnt, sm_code = load_allure_sitemap_verbose()
     known_urls_only_mode = False
 
     if up.ALLURE_SITEMAP_READY:
         print(f"🗺️ [{STORE_NAME}] sitemap.xml загружен: {sm_cnt} карточек товаров.")
     else:
-        print(f"⚠️ [{STORE_NAME}] sitemap.xml не загрузился (HTTP {sm_code}, ссылок: {sm_cnt}).")
-        if not search_filter:
-            time.sleep(1.5)
-            p_code, _, p_html = up._fetch_allure_page_via_relay_get(PROBE_URL, timeout_sec=25.0)
-            print(f"🧪 [{STORE_NAME}] Пробный запрос карточки {PROBE_URL} -> HTTP {p_code} ({len(p_html)} симв.)")
-            # Любой реальный ответ сайта (200 или 404 с полноценным HTML > 30 КБ) означает, что релей НЕ заблокирован!
-            if (p_code == 200 or (p_code == 404 and len(p_html) > 30000)) and not p_html.startswith("__ERR__:"):
-                print(f"✅ [{STORE_NAME}] Сайт отвечает без антибота! Переходим в режим обновления известных URL из БД.")
-                known_urls_only_mode = True
-            else:
+        print(f"⚠️ [{STORE_NAME}] sitemap.xml через релей не загрузился (HTTP {sm_code}, ссылок: {sm_cnt}).")
+        time.sleep(1.2)
+        p_code, _, p_html = allure_http_get(PROBE_URL, timeout_sec=25.0)
+        print(f"🧪 [{STORE_NAME}] Пробный запрос карточки через релей -> HTTP {p_code} ({len(p_html)} симв.)")
+        if (p_code == 200 or (p_code == 404 and len(p_html) > 30000)) and not p_html.startswith("__ERR__:"):
+            print(f"✅ [{STORE_NAME}] Сайт отвечает через релей! Переходим в режим обновления известных URL из БД.")
+            known_urls_only_mode = True
+        else:
+            if activate_playwright_fallback():
+                sm_cnt, sm_code = load_allure_sitemap_verbose()
+                if up.ALLURE_SITEMAP_READY:
+                    print(f"🗺️ [{STORE_NAME}] sitemap.xml загружен через Chromium: {sm_cnt} карточек товаров.")
+                else:
+                    print(f"✅ [{STORE_NAME}] Chromium загрузил сайт; работаем по известным URL из БД.")
+                    known_urls_only_mode = True
+            elif not search_filter:
                 print(
-                    f"🛡️ [{STORE_NAME}] Сайт отвечает HTTP {p_code} даже на 1 пробный запрос через релей — "
-                    f"останавливаемся, чтобы не тратить время и не трогать старые цены."
+                    f"🛡️ [{STORE_NAME}] Ни релей (HTTP {p_code}), ни Chromium не получили контент — "
+                    f"останавливаемся, чтобы не трогать старые цены."
                 )
                 return
 
@@ -498,4 +651,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        close_pw_session()
