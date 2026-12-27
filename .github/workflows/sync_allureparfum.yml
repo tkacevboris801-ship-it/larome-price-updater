@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       search_query:
-        description: 'Быстрый тест 1 аромата за 15 сек (например: Mancera Eternal Wood). Оставь пустым для полной синхронизации!'
+        description: 'Быстрый тест 1 аромата за 30 сек (например: Mancera Eternal Wood). Оставь пустым для полной синхронизации!'
         required: false
         default: ''
 
@@ -27,10 +27,11 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install dependencies (no Chromium needed)
+      - name: Install dependencies (with Chromium fallback for DDoS-Guard)
         run: |
           pip install --upgrade pip
-          pip install beautifulsoup4 supabase
+          pip install beautifulsoup4 supabase playwright
+          playwright install chromium
 
       - name: Run quick single AllureParfum test
         env:
@@ -59,10 +60,11 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install dependencies (no Chromium needed)
+      - name: Install dependencies (with Chromium fallback for DDoS-Guard)
         run: |
           pip install --upgrade pip
-          pip install beautifulsoup4 supabase
+          pip install beautifulsoup4 supabase playwright
+          playwright install chromium
 
       - name: Run gentle AllureParfum sync (shard ${{ matrix.shard }}/6)
         env:
