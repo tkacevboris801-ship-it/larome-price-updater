@@ -1,0 +1,70 @@
+name: Fill Perfume Descriptions (XML + Gemini)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Реально записывать описания в Supabase? (false = dry-run на примерах)"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      limit:
+        description: "Сколько карточек обработать за запуск (например 30 для пробы, 1500 для пачки)"
+        required: true
+        default: "30"
+        type: string
+      model:
+        description: "Модель Gemini API"
+        required: true
+        default: "gemini-3.5-flash-lite"
+        type: string
+      skip_feeds:
+        description: "Пропустить скачивание XML-фидов? (true = быстрее на 1 мин, только пирамида из БД)"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+jobs:
+  fill-descriptions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install supabase
+
+      - name: Run description generator
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          FLAGS="--limit ${{ github.event.inputs.limit }} --model ${{ github.event.inputs.model }}"
+          if [ "${{ github.event.inputs.apply }}" = "true" ]; then
+            FLAGS="$FLAGS --apply"
+          fi
+          if [ "${{ github.event.inputs.skip_feeds }}" = "true" ]; then
+            FLAGS="$FLAGS --skip-feeds"
+          fi
+          python -u fill_descriptions.py $FLAGS --out descriptions_report.csv
+
+      - name: Upload descriptions report CSV
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: descriptions-report-csv
+          path: descriptions_report.csv
+          if-no-files-found: ignore
