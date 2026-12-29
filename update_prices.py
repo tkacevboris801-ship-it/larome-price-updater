@@ -4282,16 +4282,17 @@ async def worker(worker_id: int, queue: asyncio.Queue, context, total_count: int
         # Вызываем их СРАЗУ после Randewoo (ДО Золотого Яблока и Л'Этуаль), пока туннель прокси 100% свободен
         # и не забит тяжёлыми таймаутами ЗЯ/ЛЭ (чтобы никогда не ловить net::ERR_TUNNEL_CONNECTION_FAILED)!
         extra_trusted_stores = [
-            {
-                "key": "orental",
-                "name": "Оренталь",
-                "base": "https://www.orental.ru",
-                "search_url": f"https://www.orental.ru/search/?q={encoded_plus}",
-                "search_urls": [
-                    f"https://www.orental.ru/search/?q={encoded_plus}",
-                ],
-                "card_sel": '[class*="product"], [class*="item"], [class*="catalog"], article',
-            },
+            # Оренталь временно отключён до получения официального YML-фида (HTTP 403 на IP GitHub Actions):
+            # {
+            #     "key": "orental",
+            #     "name": "Оренталь",
+            #     "base": "https://www.orental.ru",
+            #     "search_url": f"https://www.orental.ru/search/?q={encoded_plus}",
+            #     "search_urls": [
+            #         f"https://www.orental.ru/search/?q={encoded_plus}",
+            #     ],
+            #     "card_sel": '[class*="product"], [class*="item"], [class*="catalog"], article',
+            # },
             {
                 "key": "discenter",
                 "name": "Discenter",
