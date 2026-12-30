@@ -1,0 +1,41 @@
+name: Export Catalog JSON to Yandex Bucket
+
+on:
+  # Ежедневно в 08:30 МСК (05:30 UTC) — сразу после утренних sync_feeds и update_prices
+  schedule:
+    - cron: '30 5 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: sillage-export-catalog
+  cancel-in-progress: false
+
+jobs:
+  export-and-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install supabase boto3
+
+      - name: Export catalog_data.json and upload to Yandex Object Storage
+        env:
+          PYTHONUNBUFFERED: "1"
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          YC_BUCKET: "sillage-club"
+          YC_ACCESS_KEY_ID: ${{ secrets.YC_ACCESS_KEY_ID }}
+          YC_SECRET_ACCESS_KEY: ${{ secrets.YC_SECRET_ACCESS_KEY }}
+        run: |
+          python3 -u export_catalog.py
