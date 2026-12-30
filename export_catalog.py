@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 import time
 from collections import defaultdict
@@ -8,12 +9,28 @@ import boto3
 from botocore.config import Config
 from supabase import ClientOptions, create_client
 
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip()
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "").strip()
 
-YC_BUCKET = os.environ.get("YC_BUCKET", "sillage-club").strip()
-YC_ACCESS_KEY_ID = os.environ.get("YC_ACCESS_KEY_ID", "").strip()
-YC_SECRET_ACCESS_KEY = os.environ.get("YC_SECRET_ACCESS_KEY", "").strip()
+def _clean_env_url(raw_val: str | None) -> str:
+    s = (raw_val or "").strip().strip('"').strip("'")
+    m = re.search(r"https://[a-zA-Z0-9_-]+\.supabase\.co", s)
+    if m:
+        return m.group(0)
+    return "https://pdmwjgndlalwbqweuasv.supabase.co"
+
+
+def _clean_env_key(raw_val: str | None) -> str:
+    s = (raw_val or "").strip().strip('"').strip("'")
+    if "=" in s and s.upper().startswith("SUPABASE_KEY"):
+        s = s.split("=", 1)[1].strip().strip('"').strip("'")
+    return s
+
+
+SUPABASE_URL = _clean_env_url(os.environ.get("SUPABASE_URL"))
+SUPABASE_KEY = _clean_env_key(os.environ.get("SUPABASE_KEY"))
+
+YC_BUCKET = os.environ.get("YC_BUCKET", "sillage-club").strip().strip('"').strip("'")
+YC_ACCESS_KEY_ID = os.environ.get("YC_ACCESS_KEY_ID", "").strip().strip('"').strip("'")
+YC_SECRET_ACCESS_KEY = os.environ.get("YC_SECRET_ACCESS_KEY", "").strip().strip('"').strip("'")
 YC_ENDPOINT_URL = os.environ.get("YC_ENDPOINT_URL", "https://storage.yandexcloud.net").strip()
 
 # Временно скрытые магазины (до подключения официальных YML-фидов)
